@@ -268,6 +268,71 @@ class TetherPoolFailoverTests(unittest.TestCase):
                 self.assertEqual(updates[0][1]["proxy"]["server"], "http://fallback:9101/")
                 self.assertEqual(updates[0][1]["binding"]["endpoint_url"], "http://fallback:9100")
 
+    def test_cross_account_gateway_failover_and_skip_dead_ctl_battery_report(self):
+        tp = TetherPoolClient()
+        battery_calls = []
+
+        def fake_request(method, url, timeout=12.0, headers=None, **kw):
+            if url == "http://primary:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("azure-india-warp-14", "india", "20.1.1.1"))
+            if url == "http://fallback:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("aws-tokyo-warp-22", "tokyo", "13.2.2.2"))
+            if url.endswith("/v1/allocation/accounts"):
+                return _FakeResp(200, [])
+            if url.endswith("/v1/battery/event"):
+                battery_calls.append(url)
+                return _FakeResp(200, {"ok": True})
+            raise AssertionError(f"unexpected url {url}")
+
+        with patch("tetherpool.requests.request", side_effect=fake_request):
+            pa = tp.acquire("accA")
+            pb = tp.acquire("accB")
+            pc = tp.acquire("accC")
+            self.assertEqual(pa["server"], "http://primary:9101/")
+            self.assertEqual(pb["server"], "http://primary:9101/")
+            self.assertEqual(pc["server"], "http://primary:9101/")
+
+            # 1) accA fails once -> force rebind on primary (ep_gw_fail_streak=1)
+            pa2 = tp.acquire("accA", force=True)
+            self.assertEqual(pa2["server"], "http://primary:9101/")
+
+            # 2) Rotation moves to accB -> hits gateway error -> cross-account streak triggers immediate failover!
+            pb2 = tp.acquire("accB", force=True)
+            self.assertEqual(pb2["server"], "http://fallback:9101/")
+            # 3) Next rotation account accC sees primary in cooldown BEFORE wasting a generation attempt!
+            self.assertTrue(tp.proxy_on_cooled_endpoint(pc))
+            self.assertFalse(tp.proxy_on_cooled_endpoint(pb2))
+
+            # mark_proxy_ok clears fallback streak cleanly
+            tp.mark_proxy_ok("accB")
+
+        # Simulate primary control plane transport outage -> battery report skips dead primary immediately
+        tp2 = TetherPoolClient()
+        dead_battery = []
+
+        def fake_dead(method, url, timeout=12.0, headers=None, **kw):
+            if url.startswith("http://primary:9100"):
+                raise requests.ConnectionError("dead")
+            if url == "http://fallback:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("aws-tokyo-warp-22", "tokyo", "13.2.2.2"))
+            if url.endswith("/v1/allocation/accounts"):
+                return _FakeResp(200, [])
+            if url.endswith("/v1/battery/event"):
+                dead_battery.append(url)
+                return _FakeResp(200, {})
+            raise AssertionError(f"unexpected {url}")
+
+        with patch("tetherpool.requests.request", side_effect=fake_dead):
+            # Bind on primary first by cheating _bindings to mimic previously bound account before outage
+            tp2._bindings["accD"] = {
+                "data": _node(), "proxy": {"server": "http://primary:9101/"},
+                "endpoint_url": "http://primary:9100", "gateway": "http://primary:9101",
+            }
+            got = tp2.acquire("accD", force=True)
+            self.assertEqual(got["server"], "http://fallback:9101/")
+            tp2.report_proxy_error("accD")
+        self.assertEqual(dead_battery, [])
+
 
 if __name__ == "__main__":
     unittest.main()

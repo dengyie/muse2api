@@ -1531,6 +1531,17 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             # 记录 task.account/attempt，失败任务也保留账号溯源）。
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
+                if (tetherpool.enabled() and hasattr(TP, "proxy_on_cooled_endpoint")
+                        and TP.proxy_on_cooled_endpoint(cur_acc.get("proxy"))):
+                    _swapped = TP.acquire(
+                        cur_acc["id"], force=True,
+                        constraints=_egress_constraints(cur_acc))
+                    if _swapped:
+                        cur_acc = store.update_account(
+                            cur_acc["id"], proxy=_swapped,
+                            binding=_swapped.get("_binding"))
+                        engine._last_http_renew.pop(cur_acc["id"], None)
+                        log.info("【TetherPool】账号 %s 原控制面处于降级冷却，已预切换至备用出口", cur_acc["id"])
                 _bind_account_proxy(cur_acc)
                 refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
                 if refreshed:
@@ -1557,6 +1568,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
+                if tetherpool.enabled() and hasattr(TP, "mark_proxy_ok"):
+                    TP.mark_proxy_ok(cur_acc["id"])
                 if kind == "video":  # patch30e：仅 video 成功清零 refusal 连败（BUG-4）
                     store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"])

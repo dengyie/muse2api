@@ -161,26 +161,34 @@ class TetherPoolClient:
         self._last_rebind: dict[str, float] = {}
         self._last_ctl_fail = 0.0
         self._fail_until: dict[str, float] = {}
+        self._ctl_dead_until: dict[str, float] = {}
         self._active_url: str | None = None
         self._gw_fail_streak: dict[str, tuple[str, int, float]] = {}
+        self._ep_gw_fail_streak: dict[str, tuple[int, float]] = {}
         self._last_rebind_from: dict[str, tuple[str, str | None, float]] = {}
 
     def _ensure_ha_state(self):
         # 兼容测试里通过 __new__ 构造且未调 __init__ 的 stub 实例
         if not hasattr(self, "_fail_until"):
             self._fail_until = {}
+        if not hasattr(self, "_ctl_dead_until"):
+            self._ctl_dead_until = {}
         if not hasattr(self, "_active_url"):
             self._active_url = None
         if not hasattr(self, "_gw_fail_streak"):
             self._gw_fail_streak = {}
+        if not hasattr(self, "_ep_gw_fail_streak"):
+            self._ep_gw_fail_streak = {}
         if not hasattr(self, "_last_rebind_from"):
             self._last_rebind_from = {}
 
-    def _mark_endpoint_failed(self, ep_url: str):
+    def _mark_endpoint_failed(self, ep_url: str, ctl_dead: bool = True):
         now = time.monotonic()
         with self._lock:
             self._ensure_ha_state()
             self._fail_until[ep_url] = now + _ENDPOINT_FAIL_COOLDOWN
+            if ctl_dead:
+                self._ctl_dead_until[ep_url] = now + _ENDPOINT_FAIL_COOLDOWN
             self._last_ctl_fail = now
             if self._active_url == ep_url:
                 self._active_url = None
@@ -189,6 +197,7 @@ class TetherPoolClient:
         with self._lock:
             self._ensure_ha_state()
             self._fail_until.pop(ep_url, None)
+            self._ctl_dead_until.pop(ep_url, None)
             self._active_url = ep_url
 
     def _ordered_endpoints(self, aid: str | None = None,
@@ -204,19 +213,52 @@ class TetherPoolClient:
                 cur = self._bindings.get(aid)
                 cur_ep = cur.get("endpoint_url") if cur else None
                 streak = self._gw_fail_streak.get(aid)
-                if (cur_ep and streak and streak[0] == cur_ep
-                        and streak[1] >= 1 and (now - streak[2]) < _GW_STREAK_WINDOW):
-                    # 同一控制面/网关短窗口内连续两次 force 重绑说明网关本身可能已异常，
+                ep_streak = self._ep_gw_fail_streak.get(cur_ep) if cur_ep else None
+                same_acc_repeat = bool(
+                    cur_ep and streak and streak[0] == cur_ep
+                    and streak[1] >= 1 and (now - streak[2]) < _GW_STREAK_WINDOW
+                )
+                cross_acc_repeat = bool(
+                    cur_ep and ep_streak
+                    and ep_streak[0] >= 1 and (now - ep_streak[1]) < _GW_STREAK_WINDOW
+                )
+                if same_acc_repeat or cross_acc_repeat:
+                    # 同一账号连续失败或跨账号同一控制面网关连续失败 → 网关本身异常，
                     # 主动短暂冷却该端点，切到备用 TetherPool 控制面+网关。
                     self._fail_until[cur_ep] = max(
                         self._fail_until.get(cur_ep, 0.0),
                         now + _ENDPOINT_FAIL_COOLDOWN,
                     )
-                    log.warning("【TetherPool】账号 %s 在控制面 %s 连续代理异常，降级切换备用端点",
+                    log.warning("【TetherPool】账号 %s 在控制面 %s 网关连续代理异常，降级切换备用端点",
                                 aid, cur_ep)
             healthy = [(u, g) for u, g in eps if self._fail_until.get(u, 0.0) <= now]
             cooled = [(u, g) for u, g in eps if self._fail_until.get(u, 0.0) > now]
         return healthy + cooled
+
+    def proxy_on_cooled_endpoint(self, proxy: dict | None) -> bool:
+        """判断账号当前代理是否指向处于冷却中的端点且存在其它可用端点。"""
+        ep_url = self.endpoint_for_proxy(proxy)
+        if not ep_url:
+            return False
+        eps = endpoints()
+        if len(eps) <= 1:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._ensure_ha_state()
+            if self._fail_until.get(ep_url, 0.0) <= now:
+                return False
+            return any(self._fail_until.get(u, 0.0) <= now for u, _ in eps if u != ep_url)
+
+    def mark_proxy_ok(self, aid: str):
+        """生成成功时清零该账号及其所属端点的连续代理失败计数。"""
+        with self._lock:
+            self._ensure_ha_state()
+            self._gw_fail_streak.pop(aid, None)
+            cur = self._bindings.get(aid)
+            ep_url = cur.get("endpoint_url") if cur else None
+            if ep_url:
+                self._ep_gw_fail_streak.pop(ep_url, None)
 
     def endpoint_for_proxy(self, proxy: dict | None) -> str | None:
         if not proxy:
@@ -283,11 +325,9 @@ class TetherPoolClient:
         except Exception:  # noqa: BLE001
             alive = False
         if alive:
-            with self._lock:
-                self._ensure_ha_state()
-                self._fail_until.pop(target, None)
+            self._clear_endpoint_failed(target)
         else:
-            self._mark_endpoint_failed(target)
+            self._mark_endpoint_failed(target, ctl_dead=True)
         return alive
 
     def probe_endpoints(self, timeout: float = 4.0) -> dict[str, bool]:
@@ -418,7 +458,7 @@ class TetherPoolClient:
             with self._lock:
                 self._ensure_ha_state()
                 prev = self._bindings.get(aid)
-                if prev and prev.get("endpoint_url"):
+                if force and prev and prev.get("endpoint_url"):
                     self._last_rebind_from[aid] = (
                         prev["endpoint_url"],
                         (prev.get("data") or {}).get("node_name"),
@@ -431,8 +471,15 @@ class TetherPoolClient:
                     else:
                         new_cnt = 1
                     self._gw_fail_streak[aid] = (ep_url, new_cnt, now)
+                    ep_prev = self._ep_gw_fail_streak.get(ep_url)
+                    if ep_prev and (now - ep_prev[1]) < _GW_STREAK_WINDOW:
+                        self._ep_gw_fail_streak[ep_url] = (ep_prev[0] + 1, now)
+                    else:
+                        self._ep_gw_fail_streak[ep_url] = (1, now)
                 else:
                     self._gw_fail_streak[aid] = (ep_url, 0, now)
+                    if not force:
+                        self._ep_gw_fail_streak.pop(ep_url, None)
 
                 self._bindings[aid] = {
                     "data": data,
@@ -443,6 +490,7 @@ class TetherPoolClient:
                 self._last_rebind[aid] = now
                 self._last_ctl_fail = 0.0
                 self._fail_until.pop(ep_url, None)
+                self._ctl_dead_until.pop(ep_url, None)
                 self._active_url = ep_url
             log.info("【TetherPool】账号 %s 绑定出口 %s (%s, %s) via %s", aid,
                      data.get("node_name"), data.get("region"), data.get("exit_ip"), ep_url)
@@ -547,17 +595,23 @@ class TetherPoolClient:
                 target_ep = cur.get("endpoint_url")
                 if not target_node:
                     target_node = (cur.get("data") or {}).get("node_name")
+            ctl_dead = bool(
+                target_ep and self._ctl_dead_until.get(target_ep, 0.0) > time.monotonic()
+            )
+        if ctl_dead and not rebind:
+            log.info("【TetherPool】控制面 %s 已处于离线冷却，跳过阻塞 battery 上报", target_ep)
+            return None
         try:
             payload = {
                 "account_id": aid, "event_type": event_type,
                 "node_name": target_node, "target_service": "muse2api",
                 "force_rebind": bool(rebind),
             }
-            if target_ep:
+            if target_ep and not ctl_dead:
                 self._call_endpoint(target_ep, "POST", "/v1/battery/event",
-                                    json=payload, timeout=10.0)
+                                    json=payload, timeout=4.0)
             else:
-                self._ctl("POST", "/v1/battery/event", json=payload, timeout=10.0)
+                self._ctl("POST", "/v1/battery/event", json=payload, timeout=4.0)
         except Exception as exc:  # noqa: BLE001
             log.warning("【TetherPool】battery 事件上报失败: %s", str(exc)[:120])
         return self.acquire(aid, force=True) if rebind else None
