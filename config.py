@@ -167,6 +167,11 @@ class Config:
         default_factory=lambda: _env("MUSE2API_TETHERPOOL_URL", "http://127.0.0.1:9100"))
     tetherpool_gateway: str = field(
         default_factory=lambda: _env("MUSE2API_TETHERPOOL_GATEWAY", "http://127.0.0.1:9101"))
+    # HA 多活故障转移：主控制面/网关不可达或连续代理失败时自动切换备用 TetherPool
+    tetherpool_fallback_url: str = field(
+        default_factory=lambda: _env("MUSE2API_TETHERPOOL_FALLBACK_URL", ""))
+    tetherpool_fallback_gateway: str = field(
+        default_factory=lambda: _env("MUSE2API_TETHERPOOL_FALLBACK_GATEWAY", ""))
     # patch22r：控制面服务 token 与网关共享密码拆分——11-18 IP-Pool 改造后
     # 控制面 acquire 要 Bearer service token，网关 9101 要 GATEWAY_PASSWORD
     # （全局共享），两个值不再相同。

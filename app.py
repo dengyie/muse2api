@@ -4572,43 +4572,63 @@ async def _startup():
         asyncio.create_task(_tetherpool_heartbeat())
 
 
+async def _tetherpool_heartbeat_once():
+    """执行一轮 TetherPool 心跳巡检（单测可直接驱动）。"""
+    # patch30：视频熔断到期账号自动解冻（7 天）——放在心跳每轮开头，
+    # 与 pick_account 的懒判定双保险（懒判定保证到期即可用，这里落盘
+    # 清字段供 admin 视图/审计）。
+    for aid in store.thaw_due_accounts():
+        log.info("【风控熔断】账号 %s 视频冻结到期，自动解冻", aid)
+    eps = tetherpool.endpoints()
+    ep_alive = {}
+    any_alive = False
+    if len(eps) > 1:
+        ep_alive = await asyncio.to_thread(TP.probe_endpoints)
+        any_alive = any(ep_alive.values())
+    for acc in store.list_accounts():
+        _px = acc.get("proxy")
+        # patch17b（P2 根修）：跳过条件收紧——「非托管且有显式自建
+        # 代理」才不介入；无代理（加号即绑失败）或占位值账号允许
+        # 心跳补绑，否则"心跳自动补绑"承诺对这类账号落空。
+        # patch22r：条件 bug 修正——占位值 truthy 且 is_managed=False
+        # 仍会被 continue 跳过，与注释承诺相反；补 managed_placeholder
+        # 放行（否则占位账号生成链路每次 MuseProxyError 且永不自愈）。
+        if not tetherpool.is_managed(_px) and _px \
+                and not tetherpool.managed_placeholder(_px):
+            continue
+        aid = acc["id"]
+        cur_ep = (TP.endpoint_for_proxy(_px)
+                  or (acc.get("binding") or {}).get("endpoint_url"))
+        need_failover = bool(
+            len(eps) > 1 and any_alive and cur_ep
+            and ep_alive.get(cur_ep) is False
+        )
+        if not need_failover and TP.cached_binding(aid):
+            continue  # 已绑定且控制面健康：保持粘性，不 churn
+        # patch17e（P2）：补绑透传账号出口约束——否则设了 region/
+        # egress 的账号在心跳补绑后约束静默失效。
+        got = await asyncio.to_thread(
+            TP.acquire, aid, need_failover, False, _egress_constraints(acc))
+        if got:
+            # patch17：心跳补绑也回写 binding 档案（与 acquire 响应同步）
+            store.update_account(aid, proxy=got,
+                                 binding=got.get("_binding"))
+            if need_failover:
+                log.warning("【TetherPool】控制面 %s 不可用，心跳已将账号 %s 迁移至 %s",
+                            cur_ep, aid, (got.get("_binding") or {}).get("endpoint_url"))
+
+
 async def _tetherpool_heartbeat():
-    """TetherPool 心跳：周期核对托管账号绑定；控制面恢复后自动补绑（自愈）。
+    """TetherPool 心跳：周期核对托管账号绑定；主节点故障时自动切换备用端点。
 
     二开 P1/P2 根修：①网络调用 to_thread（同步 requests 阻塞 event loop 20s 的
-    故障已被 review 实锤）；②只对"进程内无绑定缓存"的账号 acquire —— 已绑定
-    账号保持节点粘性，不再每 300s churn 换出口（旧实现每次心跳换一个节点）。
+    故障已被 review 实锤）；②只对"进程内无绑定缓存"或"当前绑定控制面已离线且
+    存在健康备节点"的账号 acquire —— 健康绑定保持节点粘性，绝不无谓 churn。
     """
-    log.info("【TetherPool】心跳线程启动（间隔 300s，只补缺失绑定）")
+    log.info("【TetherPool】心跳线程启动（间隔 300s，只补缺失绑定/失活迁移）")
     while True:
         try:
-            # patch30：视频熔断到期账号自动解冻（7 天）——放在心跳每轮开头，
-            # 与 pick_account 的懒判定双保险（懒判定保证到期即可用，这里落盘
-            # 清字段供 admin 视图/审计）。
-            for aid in store.thaw_due_accounts():
-                log.info("【风控熔断】账号 %s 视频冻结到期，自动解冻", aid)
-            for acc in store.list_accounts():
-                _px = acc.get("proxy")
-                # patch17b（P2 根修）：跳过条件收紧——「非托管且有显式自建
-                # 代理」才不介入；无代理（加号即绑失败）或占位值账号允许
-                # 心跳补绑，否则"心跳自动补绑"承诺对这类账号落空。
-                # patch22r：条件 bug 修正——占位值 truthy 且 is_managed=False
-                # 仍会被 continue 跳过，与注释承诺相反；补 managed_placeholder
-                # 放行（否则占位账号生成链路每次 MuseProxyError 且永不自愈）。
-                if not tetherpool.is_managed(_px) and _px \
-                        and not tetherpool.managed_placeholder(_px):
-                    continue
-                aid = acc["id"]
-                if TP.cached_binding(aid):
-                    continue  # 已绑定：保持粘性，不 churn
-                # patch17e（P2）：补绑透传账号出口约束——否则设了 region/
-                # egress 的账号在心跳补绑后约束静默失效。
-                got = await asyncio.to_thread(
-                    TP.acquire, aid, False, False, _egress_constraints(acc))
-                if got:
-                    # patch17：心跳补绑也回写 binding 档案（与 acquire 响应同步）
-                    store.update_account(aid, proxy=got,
-                                         binding=got.get("_binding"))
+            await _tetherpool_heartbeat_once()
         except Exception as exc:  # noqa: BLE001
             log.warning("【TetherPool】心跳异常: %s", str(exc)[:120])
         await asyncio.sleep(300)

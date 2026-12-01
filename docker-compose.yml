@@ -24,6 +24,9 @@ services:
       # 生产在此前宿主 .env 显式设置这两个值（公开模板默认回环占位）
       - MUSE2API_TETHERPOOL_URL=${MUSE2API_TETHERPOOL_URL:-http://127.0.0.1:9100}
       - MUSE2API_TETHERPOOL_GATEWAY=${MUSE2API_TETHERPOOL_GATEWAY:-http://127.0.0.1:9101}
+      # HA 备用控制面/网关（可选，主节点不可用时自动故障转移）
+      - MUSE2API_TETHERPOOL_FALLBACK_URL=${MUSE2API_TETHERPOOL_FALLBACK_URL:-}
+      - MUSE2API_TETHERPOOL_FALLBACK_GATEWAY=${MUSE2API_TETHERPOOL_FALLBACK_GATEWAY:-}
       # patch22r：控制面服务 token 化后必须显式传递（此前默认密码被 11-18
       # IP-Pool 改造除名，容器重建后心跳 acquire 401 绑定悬空）
       - MUSE2API_TETHERPOOL_PASSWORD=${MUSE2API_TETHERPOOL_PASSWORD:-}
