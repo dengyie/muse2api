@@ -17,7 +17,7 @@ WORKDIR /app
 # 镜像源切换：默认使用官方源（适配 GitHub CI），国内构建可传 --build-arg USE_CN_MIRROR=1
 ARG USE_CN_MIRROR=0
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then sed -i 's|deb.debian.org|mirrors.cloud.tencent.com|g' /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true; fi
-RUN if [ "$USE_CN_MIRROR" = "1" ]; then pip config set global.index-url https://mirrors.cloud.tencent.com/pypi/simple; fi
+RUN if [ "$USE_CN_MIRROR" = "1" ]; then pip config set global.index-url https://mirrors.aliyun.com/pypi/simple && pip config set global.extra-index-url https://pypi.org/simple; fi
 
 # 安装 Chromium、中文字体与核心依赖（上游 1.6.11 新增 ffmpeg：视频缩略图）
 RUN apt-get update && apt-get install -y --no-install-recommends \
