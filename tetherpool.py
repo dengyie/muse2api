@@ -193,12 +193,13 @@ class TetherPoolClient:
             if self._active_url == ep_url:
                 self._active_url = None
 
-    def _clear_endpoint_failed(self, ep_url: str):
+    def _clear_endpoint_failed(self, ep_url: str, set_active: bool = True):
         with self._lock:
             self._ensure_ha_state()
             self._fail_until.pop(ep_url, None)
             self._ctl_dead_until.pop(ep_url, None)
-            self._active_url = ep_url
+            if set_active:
+                self._active_url = ep_url
 
     def _ordered_endpoints(self, aid: str | None = None,
                            force: bool = False) -> list[tuple[str, str]]:
@@ -325,7 +326,7 @@ class TetherPoolClient:
         except Exception:  # noqa: BLE001
             alive = False
         if alive:
-            self._clear_endpoint_failed(target)
+            self._clear_endpoint_failed(target, set_active=False)
         else:
             self._mark_endpoint_failed(target, ctl_dead=True)
         return alive

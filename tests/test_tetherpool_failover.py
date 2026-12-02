@@ -216,6 +216,12 @@ class TetherPoolFailoverTests(unittest.TestCase):
             self.assertEqual(health2, {"http://primary:9100": True, "http://fallback:9100": True})
             p2 = tp.acquire("acc2")
             self.assertEqual(p2["server"], "http://primary:9101/")
+            # Subsequent probe_endpoints() must NOT overwrite active endpoint to fallback-1!
+            tp.probe_endpoints()
+            st_after = tp.status()
+            self.assertEqual(st_after["control_plane"], "http://primary:9100")
+            self.assertTrue(st_after["endpoints"][0]["active"])
+            self.assertFalse(st_after["endpoints"][1]["active"])
             # Existing acc1 keeps sticky cached binding on fallback without needless churn
             self.assertEqual(tp.acquire("acc1", only_if_missing=True)["server"], "http://fallback:9101/")
 
@@ -332,6 +338,52 @@ class TetherPoolFailoverTests(unittest.TestCase):
             self.assertEqual(got["server"], "http://fallback:9101/")
             tp2.report_proxy_error("accD")
         self.assertEqual(dead_battery, [])
+
+    def test_safe_chat_stream_rebinds_and_retries_on_proxy_error(self):
+        import app
+        from engine import MuseProxyError
+
+        fake_acc = {
+            "id": "acc-chat",
+            "label": "chat-1",
+            "cookies": {"hatch_sess": "fake"},
+            "proxy": {"server": "http://primary:9101/", "username": "u", "password": "p"},
+            "binding": {"node_id": "n1", "region": "sg", "endpoint_url": "http://primary:9100"},
+        }
+        stream_calls = {"n": 0}
+        rebind_calls = []
+
+        def fake_chat_stream(cookies, prompt, expires, timeout, account_id=None, stop_event=None):
+            stream_calls["n"] += 1
+            if stream_calls["n"] == 1:
+                raise MuseProxyError("proxy tunnel failed")
+            yield "OK"
+
+        class _FakeChatPool:
+            def acquire(self, account_id=None, rotate=False, force_rotate=False, timeout=None, **kw):
+                return dict(fake_acc)
+
+            def release(self, aid):
+                pass
+
+        with patch.object(app, "GEN_LOCK", __import__("threading").Lock()), \
+             patch.object(app, "ACCOUNT_POOL", _FakeChatPool()), \
+             patch.object(app.store, "get_account", return_value=dict(fake_acc)), \
+             patch.object(app.store, "touch_keepalive"), \
+             patch.object(app.store, "mark"), \
+             patch.object(app, "_renew_and_persist", return_value=None), \
+             patch.object(app, "_sync_cookies", return_value=None), \
+             patch.object(app, "_rebind_on_proxy_error",
+                          side_effect=lambda aid, acc: (rebind_calls.append(aid) or dict(fake_acc))), \
+             patch.object(app.engine, "start"), \
+             patch.object(app.engine, "close_current_page"), \
+             patch.object(app.engine, "chat_stream", side_effect=fake_chat_stream):
+            chunks = list(app.safe_chat_stream(
+                fake_acc["cookies"], "hi", None, 30, fake_acc["id"]
+            ))
+        self.assertEqual(chunks, ["OK"])
+        self.assertEqual(stream_calls["n"], 2)
+        self.assertEqual(rebind_calls, ["acc-chat"])
 
 
 if __name__ == "__main__":

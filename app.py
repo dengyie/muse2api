@@ -560,6 +560,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
             if not slot_acquired:
                 q.put(("error", MuseGenerationError("等待对话并发槽位超时")))  # 队列此时必空（尚未产出），直投安全
                 return
+            rebound_chat = False
             for attempt in range(2):
                 if stop_event.is_set():
                     return
@@ -574,20 +575,40 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if not alt or alt["id"] == cur_id:
                         if alt:
                             leased_id = alt["id"]
-                        break
-                    cur_id = alt["id"]
-                    leased_id = cur_id
-                    cur_cookies = alt["cookies"]
-                    cur_exp = alt.get("cookies_exp")
-                    log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
+                        if alt and rebound_chat:
+                            cur_cookies = alt["cookies"]
+                            cur_exp = alt.get("cookies_exp")
+                            log.info("【TetherPool】重绑已完成，单号池原地重试对话 %s (%s)",
+                                     alt.get("label"), cur_id)
+                        else:
+                            break
+                    else:
+                        cur_id = alt["id"]
+                        leased_id = cur_id
+                        cur_cookies = alt["cookies"]
+                        cur_exp = alt.get("cookies_exp")
+                        log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
                 elif cur_id:
                     ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
                     leased_id = cur_id
 
+                rebound_chat = False
                 yielded = False
                 try:
                     if cur_id:
-                        _bind_account_proxy(store.get_account(cur_id) or {})
+                        cur_acc = store.get_account(cur_id) or {}
+                        if (tetherpool.enabled() and hasattr(TP, "proxy_on_cooled_endpoint")
+                                and TP.proxy_on_cooled_endpoint(cur_acc.get("proxy"))):
+                            _swapped = TP.acquire(
+                                cur_id, force=True,
+                                constraints=_egress_constraints(cur_acc))
+                            if _swapped:
+                                cur_acc = store.update_account(
+                                    cur_id, proxy=_swapped,
+                                    binding=_swapped.get("_binding")) or cur_acc
+                                engine._last_http_renew.pop(cur_id, None)
+                                log.info("【TetherPool】账号 %s 原控制面处于降级冷却，已预切换至备用出口", cur_id)
+                        _bind_account_proxy(cur_acc)
                         refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
                         if refreshed:
                             cur_cookies = refreshed["cookies"]
@@ -605,6 +626,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             return
                     if cur_id:
                         store.mark(cur_id, True, "")
+                        if tetherpool.enabled() and hasattr(TP, "mark_proxy_ok"):
+                            TP.mark_proxy_ok(cur_id)
                         _sync_cookies(cur_id)
                     return
                 except MuseAuthError as exc:
@@ -612,6 +635,17 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if cur_id:
                         store.mark(cur_id, False, str(exc))
                     engine.close_current_page()
+                    if yielded:
+                        break
+                except MuseProxyError as exc:
+                    last_exc = exc
+                    if cur_id:
+                        store.touch_keepalive(cur_id, None, f"代理异常: {str(exc)[:160]}")
+                    engine.close_current_page()
+                    if not yielded and cur_id:
+                        _acc = store.get_account(cur_id) or {}
+                        if _rebind_on_proxy_error(cur_id, _acc):
+                            rebound_chat = True
                     if yielded:
                         break
                 except Exception as exc:
