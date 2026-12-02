@@ -456,17 +456,21 @@ class TetherPoolClient:
             else:
                 proxy = _gateway_proxy(aid, data)
             now = time.monotonic()
+            prev_release_ep: str | None = None
             with self._lock:
                 self._ensure_ha_state()
                 prev = self._bindings.get(aid)
-                if force and prev and prev.get("endpoint_url"):
+                prev_ep = prev.get("endpoint_url") if prev else None
+                if prev_ep and prev_ep != ep_url and self._ctl_dead_until.get(prev_ep, 0.0) <= now:
+                    prev_release_ep = prev_ep
+                if force and prev_ep:
                     self._last_rebind_from[aid] = (
-                        prev["endpoint_url"],
+                        prev_ep,
                         (prev.get("data") or {}).get("node_name"),
                         now,
                     )
                 prev_streak = self._gw_fail_streak.get(aid)
-                if force and prev and prev.get("endpoint_url") == ep_url:
+                if force and prev and prev_ep == ep_url:
                     if prev_streak and prev_streak[0] == ep_url and (now - prev_streak[2]) < _GW_STREAK_WINDOW:
                         new_cnt = prev_streak[1] + 1
                     else:
@@ -493,6 +497,15 @@ class TetherPoolClient:
                 self._fail_until.pop(ep_url, None)
                 self._ctl_dead_until.pop(ep_url, None)
                 self._active_url = ep_url
+            if prev_release_ep:
+                # 跨控制面迁移且原控制面可触达时，顺手释放旧池 allocation 防配额幽灵占槽
+                try:
+                    self._call_endpoint(
+                        prev_release_ep, "POST", "/v1/allocation/release",
+                        params={"service": "muse2api", "account_id": aid},
+                        timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
             log.info("【TetherPool】账号 %s 绑定出口 %s (%s, %s) via %s", aid,
                      data.get("node_name"), data.get("region"), data.get("exit_ip"), ep_url)
             # patch17：附绑定档案（node/exit_ip），app 层写账号 binding
@@ -533,33 +546,38 @@ class TetherPoolClient:
         return 0
 
     def release(self, aid: str) -> bool:
-        """删除账号时释放 ip-pool 绑定（防止 allocation 泄漏）；失败仅告警。"""
+        """删除账号时释放 ip-pool 绑定（跨主备全清理，防止幽灵占槽）；失败仅告警。"""
         if not enabled():
             return False
+        now = time.monotonic()
         with self._lock:
+            self._ensure_ha_state()
             cur = self._bindings.get(aid)
             bound_ep = cur.get("endpoint_url") if cur else None
+            dead_map = dict(self._ctl_dead_until)
+        ordered_urls = [u for u, _ in self._ordered_endpoints()]
         candidates = ([bound_ep] if bound_ep else []) + [
-            u for u, _ in self._ordered_endpoints() if u != bound_ep
+            u for u in ordered_urls if u != bound_ep
         ]
+        if not candidates:
+            candidates = [_cfg()["url"].rstrip("/")]
+        live_candidates = [u for u in candidates if dead_map.get(u, 0.0) <= now]
+        targets = live_candidates or candidates
         try:
-            if not candidates:
-                candidates = [_cfg()["url"].rstrip("/")]
+            released_any = False
             last_exc: Exception | None = None
-            for ep_url in candidates:
+            for ep_url in targets:
                 try:
                     self._call_endpoint(
                         ep_url, "POST", "/v1/allocation/release",
                         params={"service": "muse2api", "account_id": aid},
-                        timeout=10.0)
-                    return True
+                        timeout=4.0)
+                    released_any = True
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
-                    if not _is_failover_error(exc):
-                        break
-            if last_exc:
+            if not released_any and last_exc:
                 log.warning("【TetherPool】释放账号 %s 绑定失败: %s", aid, str(last_exc)[:120])
-            return False
+            return released_any
         finally:
             with self._lock:
                 self._bindings.pop(aid, None)
@@ -632,6 +650,11 @@ class TetherPoolClient:
             active_url = self._active_url or (eps[0][0] if eps else c["url"].rstrip("/"))
             active_gw = next((g for u, g in eps if u == active_url),
                              eps[0][1] if eps else c["gateway"].rstrip("/"))
+            binding_counts: dict[str, int] = {}
+            for _v in self._bindings.values():
+                _ep = _v.get("endpoint_url")
+                if _ep:
+                    binding_counts[_ep] = binding_counts.get(_ep, 0) + 1
             ep_rows = []
             for idx, (u, g) in enumerate(eps):
                 cd = max(0, int(self._fail_until.get(u, 0.0) - now))
@@ -642,6 +665,7 @@ class TetherPoolClient:
                     "alive": cd == 0,
                     "cooldown_remaining": cd,
                     "active": u == active_url,
+                    "bindings_count": binding_counts.get(u, 0),
                 })
             if len(ep_rows) > 1:
                 # 多端点模式下，任意端点健康即视为控制面服务可用；单端点保持原判逻辑

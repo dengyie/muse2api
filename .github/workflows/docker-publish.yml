@@ -27,7 +27,7 @@ jobs:
         run: |
           pip install --no-cache-dir -r requirements.txt
           python -m py_compile app.py auto_login.py credentials.py config.py store.py engine.py cdp.py proxy.py tetherpool.py mediabak.py idempotency.py updater.py generation_timing.py thumbnails.py
-          python -m unittest test_auto_login.py -v
+          python -m unittest test_auto_login.py tests/test_tetherpool_failover.py -v
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

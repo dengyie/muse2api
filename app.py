@@ -292,6 +292,22 @@ def _account_proxy(account: dict):
     return account.get("proxy")
 
 
+def _maybe_swap_cooled_proxy(aid: str, acc: dict) -> dict:
+    """若账号当前代理指向已冷却的控制面端点且存在可用备池，预切换至健康备池。"""
+    if not (aid and tetherpool.enabled()
+            and hasattr(TP, "proxy_on_cooled_endpoint")
+            and TP.proxy_on_cooled_endpoint(acc.get("proxy"))):
+        return acc
+    _swapped = TP.acquire(aid, force=True, constraints=_egress_constraints(acc))
+    if not _swapped:
+        return acc
+    _updated = store.update_account(aid, proxy=_swapped, binding=_swapped.get("_binding"))
+    acc = _updated or {**acc, "proxy": _swapped, "binding": _swapped.get("_binding")}
+    engine._last_http_renew.pop(aid, None)
+    log.info("【TetherPool】账号 %s 原控制面处于降级冷却，已预切换至备用出口", aid)
+    return acc
+
+
 def _rebind_on_proxy_error(acc_id: str, acc: dict) -> dict | None:
     """patch25：代理异常 → 上报 battery 事件 + 带约束强制重绑 + binding 落库。
 
@@ -313,7 +329,8 @@ def _rebind_on_proxy_error(acc_id: str, acc: dict) -> dict | None:
             # close_current_page 语义。_close_page 幂等（page=None 跳过）。
             engine.close_current_page()
             acc = store.update_account(acc_id, proxy=new_proxy,
-                                       binding=new_proxy.get("_binding"))
+                                       binding=new_proxy.get("_binding")) \
+                or {**acc, "proxy": new_proxy, "binding": new_proxy.get("_binding")}
             engine._last_http_renew.pop(acc_id, None)
             _bind_account_proxy(acc)
             log.info("【TetherPool】账号 %s 代理异常已重绑（探测/诊断路径）", acc_id)
@@ -561,9 +578,11 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 q.put(("error", MuseGenerationError("等待对话并发槽位超时")))  # 队列此时必空（尚未产出），直投安全
                 return
             rebound_chat = False
-            for attempt in range(2):
+            for attempt in range(3):
                 if stop_event.is_set():
                     return
+                if attempt == 2 and not isinstance(last_exc, MuseProxyError):
+                    break
                 if attempt > 0:
                     if leased_id:
                         ACCOUNT_POOL.release(leased_id)
@@ -596,18 +615,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 yielded = False
                 try:
                     if cur_id:
-                        cur_acc = store.get_account(cur_id) or {}
-                        if (tetherpool.enabled() and hasattr(TP, "proxy_on_cooled_endpoint")
-                                and TP.proxy_on_cooled_endpoint(cur_acc.get("proxy"))):
-                            _swapped = TP.acquire(
-                                cur_id, force=True,
-                                constraints=_egress_constraints(cur_acc))
-                            if _swapped:
-                                cur_acc = store.update_account(
-                                    cur_id, proxy=_swapped,
-                                    binding=_swapped.get("_binding")) or cur_acc
-                                engine._last_http_renew.pop(cur_id, None)
-                                log.info("【TetherPool】账号 %s 原控制面处于降级冷却，已预切换至备用出口", cur_id)
+                        cur_acc = _maybe_swap_cooled_proxy(cur_id, store.get_account(cur_id) or {})
                         _bind_account_proxy(cur_acc)
                         refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
                         if refreshed:
@@ -1565,17 +1573,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             # 记录 task.account/attempt，失败任务也保留账号溯源）。
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
-                if (tetherpool.enabled() and hasattr(TP, "proxy_on_cooled_endpoint")
-                        and TP.proxy_on_cooled_endpoint(cur_acc.get("proxy"))):
-                    _swapped = TP.acquire(
-                        cur_acc["id"], force=True,
-                        constraints=_egress_constraints(cur_acc))
-                    if _swapped:
-                        cur_acc = store.update_account(
-                            cur_acc["id"], proxy=_swapped,
-                            binding=_swapped.get("_binding"))
-                        engine._last_http_renew.pop(cur_acc["id"], None)
-                        log.info("【TetherPool】账号 %s 原控制面处于降级冷却，已预切换至备用出口", cur_acc["id"])
+                cur_acc = _maybe_swap_cooled_proxy(cur_acc["id"], cur_acc)
                 _bind_account_proxy(cur_acc)
                 refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
                 if refreshed:
@@ -1631,7 +1629,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     if new_proxy:
                         # patch17：重绑成功同步更新 binding 档案
                         cur_acc = store.update_account(cur_acc["id"], proxy=new_proxy,
-                                                       binding=new_proxy.get("_binding"))
+                                                       binding=new_proxy.get("_binding")) \
+                            or {**cur_acc, "proxy": new_proxy, "binding": new_proxy.get("_binding")}
                         engine._last_http_renew.pop(cur_acc["id"], None)
                         rebound = True
                         log.info("【TetherPool】账号 %s 代理异常已重绑", cur_acc["id"])
@@ -1665,7 +1664,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                             if new_proxy:
                                 cur_acc = store.update_account(
                                     cur_acc["id"], proxy=new_proxy,
-                                    binding=new_proxy.get("_binding"))
+                                    binding=new_proxy.get("_binding")) \
+                                    or {**cur_acc, "proxy": new_proxy, "binding": new_proxy.get("_binding")}
                                 engine._last_http_renew.pop(cur_acc["id"], None)
                                 rebound = True
                                 rebound_failed = False

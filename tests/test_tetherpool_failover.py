@@ -385,6 +385,155 @@ class TetherPoolFailoverTests(unittest.TestCase):
         self.assertEqual(stream_calls["n"], 2)
         self.assertEqual(rebind_calls, ["acc-chat"])
 
+    def test_safe_chat_stream_gateway_half_failure_three_step_failover(self):
+        import app
+        from engine import MuseProxyError
+
+        tp = TetherPoolClient()
+        acc1 = {
+            "id": "c-acc1", "label": "c1", "cookies": {"hatch_sess": "a"},
+            "proxy": {"server": "http://primary:9101/", "username": "u1", "password": "p"},
+            "binding": {"node_id": "n1", "region": "sg", "endpoint_url": "http://primary:9100"},
+        }
+        acc2 = {
+            "id": "c-acc2", "label": "c2", "cookies": {"hatch_sess": "b"},
+            "proxy": {"server": "http://primary:9101/", "username": "u2", "password": "p"},
+            "binding": {"node_id": "n1", "region": "sg", "endpoint_url": "http://primary:9100"},
+        }
+        accounts = {"c-acc1": dict(acc1), "c-acc2": dict(acc2)}
+
+        def fake_request(method, url, timeout=12.0, headers=None, **kw):
+            if url == "http://primary:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("primary-gw-broken", "sg", "18.1.1.1"))
+            if url == "http://fallback:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("fallback-healthy", "tokyo", "13.3.3.3"))
+            if url.endswith("/v1/allocation/accounts"):
+                return _FakeResp(200, [])
+            if url.endswith("/v1/allocation/release") or url.endswith("/v1/battery/event"):
+                return _FakeResp(200, {"ok": True})
+            raise AssertionError(f"unexpected {url}")
+
+        class _TwoAccPool:
+            def __init__(self):
+                self.rot = 0
+
+            def acquire(self, account_id=None, rotate=False, force_rotate=False, timeout=None, **kw):
+                if account_id:
+                    return dict(accounts[account_id])
+                self.rot += 1
+                aid = "c-acc2" if self.rot % 2 == 1 else "c-acc1"
+                return dict(accounts[aid])
+
+            def release(self, aid):
+                pass
+
+        def fake_update(aid, **kw):
+            accounts[aid].update({k: v for k, v in kw.items() if v is not None})
+            return dict(accounts[aid])
+
+        attempts_seen = []
+
+        def fake_chat_stream(cookies, prompt, expires, timeout, account_id=None, stop_event=None):
+            px = app._account_proxy(accounts[account_id])
+            attempts_seen.append((account_id, px.get("server")))
+            if px.get("server") == "http://primary:9101/":
+                raise MuseProxyError("primary gateway 407")
+            yield "OK-FALLBACK"
+
+        with patch("tetherpool.requests.request", side_effect=fake_request), \
+             patch.object(app, "TP", tp), \
+             patch.object(app, "GEN_LOCK", __import__("threading").Lock()), \
+             patch.object(app, "ACCOUNT_POOL", _TwoAccPool()), \
+             patch.object(app.store, "get_account", side_effect=lambda aid: dict(accounts[aid])), \
+             patch.object(app.store, "update_account", side_effect=fake_update), \
+             patch.object(app.store, "touch_keepalive"), \
+             patch.object(app.store, "mark"), \
+             patch.object(app, "_renew_and_persist", return_value=None), \
+             patch.object(app, "_sync_cookies", return_value=None), \
+             patch.object(app.engine, "start"), \
+             patch.object(app.engine, "close_current_page"), \
+             patch.object(app.engine, "chat_stream", side_effect=fake_chat_stream):
+            tp.acquire("c-acc1")
+            tp.acquire("c-acc2")
+            chunks = list(app.safe_chat_stream(
+                acc1["cookies"], "hi", None, 30, "c-acc1"
+            ))
+        self.assertEqual(chunks, ["OK-FALLBACK"])
+        # 3-step recovery: c-acc1 (primary) -> c-acc2 (primary triggers cross-acc failover) -> c-acc1 (pre-swapped to fallback)
+        self.assertEqual(
+            attempts_seen,
+            [("c-acc1", "http://primary:9101/"),
+             ("c-acc2", "http://primary:9101/"),
+             ("c-acc1", "http://fallback:9101/")],
+        )
+
+    def test_migration_and_delete_release_across_endpoints_and_bindings_count(self):
+        tp = TetherPoolClient()
+        releases = []
+
+        def fake_request(method, url, timeout=12.0, headers=None, **kw):
+            if url == "http://primary:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("p-node", "sg", "18.1.1.1"))
+            if url == "http://fallback:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("f-node", "tokyo", "13.2.2.2"))
+            if url.endswith("/v1/allocation/accounts"):
+                return _FakeResp(200, [])
+            if url.endswith("/v1/allocation/release"):
+                releases.append((url, (kw.get("params") or {}).get("account_id")))
+                return _FakeResp(200, {"success": True})
+            raise AssertionError(f"unexpected {url}")
+
+        with patch("tetherpool.requests.request", side_effect=fake_request):
+            tp.acquire("a1")
+            tp.acquire("a2")
+            # Force gateway-streak migration of a1 onto fallback while primary :9100 is still alive
+            tp.acquire("a1", force=True)
+            tp.acquire("a1", force=True)
+            # Migration must best-effort release a1 on primary
+            self.assertIn(("http://primary:9100/v1/allocation/release", "a1"), releases)
+
+            st = tp.status()
+            counts = {row["url"]: row["bindings_count"] for row in st["endpoints"]}
+            self.assertEqual(counts, {"http://primary:9100": 1, "http://fallback:9100": 1})
+
+            releases.clear()
+            ok = tp.release("a1")
+            self.assertTrue(ok)
+            # Delete releases across all live endpoints to prevent ghost allocations
+            self.assertEqual(
+                set(releases),
+                {("http://fallback:9100/v1/allocation/release", "a1"),
+                 ("http://primary:9100/v1/allocation/release", "a1")},
+            )
+
+    def test_maybe_swap_cooled_proxy_handles_none_store_update(self):
+        import app
+
+        tp = TetherPoolClient()
+
+        def fake_request(method, url, timeout=12.0, headers=None, **kw):
+            if url.startswith("http://primary:9100"):
+                raise requests.ConnectionError("primary down")
+            if url == "http://fallback:9100/v1/allocation/acquire":
+                return _FakeResp(200, _node("f-node", "tokyo", "13.2.2.2"))
+            if url.endswith("/v1/allocation/accounts"):
+                return _FakeResp(200, [])
+            raise AssertionError(f"unexpected {url}")
+
+        acc = {
+            "id": "acc-null",
+            "proxy": {"server": "http://primary:9101/", "username": "u", "password": "p"},
+            "binding": {"node_id": "p", "region": "sg", "endpoint_url": "http://primary:9100"},
+        }
+        with patch("tetherpool.requests.request", side_effect=fake_request), \
+             patch.object(app, "TP", tp), \
+             patch.object(app.store, "update_account", return_value=None):
+            tp._mark_endpoint_failed("http://primary:9100")
+            res = app._maybe_swap_cooled_proxy("acc-null", acc)
+        self.assertEqual(res["id"], "acc-null")
+        self.assertEqual(res["proxy"]["server"], "http://fallback:9101/")
+        self.assertEqual(res["binding"]["endpoint_url"], "http://fallback:9100")
+
 
 if __name__ == "__main__":
     unittest.main()
