@@ -364,6 +364,50 @@ def fmt_ts(ts: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
+# ---------------------------------------------------------------- 读登录邮箱
+def probe_login_email(ws: WS) -> str:
+    """从登录页 DOM 抓用户正在输入的邮箱（patch33）。
+
+    muse.ai 登录后的账户身份走加密通道（Noise WS），cookie 持有者也读不出
+    账户名；唯一窗口是登录过程中用户在输入框里填的邮箱——CDP 直接可读。
+    在 cookie 轮询循环里捎带调用（2s 一次），抓不到返回空串，绝不抛异常。
+    隐私：只在本地用作 label，不进日志。
+    """
+    try:
+        res = ws.call("Runtime.evaluate", {"expression": (
+            "(function(){"
+            "var els = document.querySelectorAll('input[type=email], input[name*=email i],"
+            " input[autocomplete*=email i], input[placeholder*=mail i]');"
+            "for (var i = 0; i < els.length; i++) {"
+            "  var v = (els[i].value || '').trim();"
+            "  if (v && v.indexOf('@') > 0 && v.indexOf('.') > 1 && v.indexOf(' ') < 0) return v;"
+            "}"
+            "return '';"
+            "})()"),
+            "returnByValue": True}, timeout=5)
+        v = res.get("result", {}).get("value")
+        if not isinstance(v, str):
+            return ""
+        # 基本形态校验：xx@yy.zz；再挡掉 muse 页面上可能出现的示例文案
+        if "@" not in v or v.startswith("example") or v.endswith("muse.ai"):
+            return ""
+        return v.strip().lower()
+    except Exception:                              # noqa: BLE001
+        return ""
+
+
+def email_to_label(email: str) -> str:
+    """邮箱 → 账号标签：@ 前缀小写后清洗为安全字符（与服务端 login_session 同规则）。
+
+    允许字母数字与 - _ .；无 @（不是合法邮箱形态）返回空串——调用方据此
+    走时间戳命名兜底。
+    """
+    if not email or "@" not in email:
+        return ""
+    prefix = email.split("@", 1)[0].lower()
+    return "".join(c for c in prefix if c.isalnum() or c in "-_.")[:40]
+
+
 # ---------------------------------------------------------------- 主流程
 def main() -> int:
     init_console()
@@ -401,6 +445,12 @@ def main() -> int:
         return 2
     if not args.label:
         args.label = "muse-" + time.strftime("%m%d-%H%M")
+    # patch33：自动命名。用户没传 --label 时（此时 label 是时间戳占位），
+    # 从登录页输入框抓真实登录邮箱 → @ 前缀作 label。用户显式传了 --label
+    # 则完全尊重，不覆盖（--label x 与 --label=x 两种形式都算）。
+    auto_label = not any(a == "--label" or a.startswith("--label=")
+                         for a in sys.argv[1:])
+    got_email = ""
     if args.token:
         say(f"使用一次性导入令牌（{args.token[:12]}…，导入成功即失效）")
 
@@ -476,6 +526,14 @@ def main() -> int:
                 continue
 
             have = [n for n in ESSENTIAL if n in got]
+            if auto_label and not got_email:
+                # patch33：cookie 轮询捎带抓登录邮箱（每轮一次，抓到即停）
+                got_email = probe_login_email(ws)
+                if got_email:
+                    cand = email_to_label(got_email)
+                    if cand:
+                        args.label = cand
+                        say(f"  ✓ 从登录输入框识别到账户邮箱，自动命名：{cand}")
             if len(have) == len(ESSENTIAL):
                 # patch26：cookie 在手 + 服务端确认登录态才动手。旧的失效
                 # cookie 挂在 profile 里时单看「有 hatch_sess」会误判完成。
@@ -538,6 +596,9 @@ def main() -> int:
         say()
         say("=" * 66)
         say(f"✓ 导入成功！账号标签：{r['added'][0]['label']}")
+        if auto_label and not got_email:
+            say("  （未传 --label 且登录页没抓到邮箱——多为 magic-link 登录；")
+            say("   如需可读名称，用 PATCH /admin/accounts/{id} 改 label）")
         say(f"  账号 ID：{r['added'][0]['id']}")
         say(f"  共 {r['added'][0]['cookie_count']} 条 cookie")
         if r.get("warning"):

@@ -3111,8 +3111,19 @@ async def remote_login_ws(ws: WebSocket, token: str = ""):
             proxy_out = {k: v for k, v in (sess.proxy or {}).items()
                          if not k.startswith("_")}
             binding = (sess.proxy or {}).get("_binding")
+            # patch33：自动命名——label 无显式指定（落 ID/时间戳占位态）时，
+            # 用登录页输入框抓到的真实邮箱 @ 前缀作 label。用户在管理页
+            # 显式填了 label_hint 则尊重不覆盖。
+            final_label = sess.label
+            if sess.login_email:
+                cand = RemoteLoginSession.email_to_label(sess.login_email)
+                if cand and (not final_label or final_label == sess.aid):
+                    final_label = cand
+            if final_label != sess.label:
+                log.info("【远程登录】账号自动命名：%s → %s（来源：登录页输入框）",
+                         sess.aid, final_label)
             acc = store.add_account({k: v["value"] for k, v in cookies.items()},
-                                    sess.label, cookies_exp=exp or None, aid=sess.aid)
+                                    final_label, cookies_exp=exp or None, aid=sess.aid)
             if proxy_out:
                 store.update_account(acc["id"], proxy=proxy_out, binding=binding)
             outcome = {"t": "done", "id": acc["id"], "label": acc["label"],

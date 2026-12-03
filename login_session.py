@@ -55,6 +55,7 @@ class RemoteLoginSession:
         self._frame_seq = 0
         self._last_probe = 0.0
         self.on_login_probe = None           # 测试钩子：注入替代 _probe_logged_in
+        self.login_email: str = ""           # patch33：登录页输入框抓到的邮箱
 
     # ------------------------------------------------------------ 生命周期
     def start(self, engine) -> None:
@@ -186,6 +187,52 @@ class RemoteLoginSession:
             self.error = f"输入转发失败：{type(exc).__name__}"
 
     # ------------------------------------------------------------ 登录检测
+    _EMAIL_JS = (
+        "(function(){"
+        "var els = document.querySelectorAll('input[type=email], input[name*=email i],"
+        " input[autocomplete*=email i], input[placeholder*=mail i]');"
+        "for (var i = 0; i < els.length; i++) {"
+        "  var v = (els[i].value || '').trim();"
+        "  if (v && v.indexOf('@') > 0 && v.indexOf('.') > 1 && v.indexOf(' ') < 0) return v;"
+        "}"
+        "return '';"
+        "})()"
+    )
+
+    def _grab_login_email(self) -> str:
+        """patch33：登录页输入框抓邮箱（见 tools/get_muse_cookie.py 同款）。
+
+        muse.ai 登录后身份走加密 Noise WS，已登录态读不出账户名；唯一窗口
+        是登录中用户填的邮箱。必须在**登录成功前**抓（登录后页面跳转聊天
+        界面输入框消失）。抓不到返回空串；隐私：只作 label 用，不进日志。
+        """
+        if not self.page:
+            return ""
+        try:
+            res = self.page.send("Runtime.evaluate",
+                                 {"expression": self._EMAIL_JS,
+                                  "returnByValue": True}, timeout=5)
+            v = ((res.get("result") or {}).get("result") or {}).get("value")
+            if not isinstance(v, str):
+                return ""
+            if "@" not in v or v.startswith("example") or v.endswith("muse.ai"):
+                return ""
+            return v.strip().lower()
+        except Exception:                          # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def email_to_label(email: str) -> str:
+        """邮箱 → 账号标签：@ 前缀小写后清洗为安全字符（与 CLI 导号脚本同规则）。
+
+        允许字母数字与 - _ .；无 @（不是合法邮箱形态）返回空串——调用方
+        据此走占位命名兜底。
+        """
+        if not email or "@" not in email:
+            return ""
+        prefix = email.split("@", 1)[0].lower()
+        return "".join(c for c in prefix if c.isalnum() or c in "-_.")[:40]
+
     def check_login(self, engine) -> bool:
         """轮询登录态：Storage.getCookies 拿到 hatch_sess 且 /api/session 200。
 
@@ -197,6 +244,10 @@ class RemoteLoginSession:
         if now - self._last_probe < PROBE_INTERVAL:
             return self.logged_in
         self._last_probe = now
+        # patch33：登录中（含跳转前的最后一轮）捎带抓登录邮箱——登录成功后
+        # 页面跳走输入框就没了。抓到即不再重复抓。
+        if not self.login_email:
+            self.login_email = self._grab_login_email()
         probe = self.on_login_probe or self._probe_logged_in
         try:
             self.logged_in = bool(probe(engine))
