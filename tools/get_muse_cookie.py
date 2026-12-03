@@ -365,33 +365,124 @@ def fmt_ts(ts: int) -> str:
 
 
 # ---------------------------------------------------------------- 读登录邮箱
-def probe_login_email(ws: WS) -> str:
-    """从登录页 DOM 抓用户正在输入的邮箱（patch33）。
+# patch33b：与 login_session.RemoteLoginSession 同款钩子（CLI 必须单文件
+# 标准库自足，不能 import 仓内模块——故复制不导入）。
+# 页面内自跑：input 记草稿、表单 submit / 密码框回车时定稿进 sessionStorage
+# （同一 tab 跨导航存活），登录跳走后轮询端仍能读回。只在登录表单上下文
+# 采集，绝不碰聊天正文。muse.ai 登录后身份走加密 Noise WS，cookie 持有者
+# 读不出账户名——这是唯一可信命名窗口。
+EMAIL_HOOK_JS = (
+    "(function(){"
+    "if (window.__museEmailHook) return; window.__museEmailHook=1;"
+    "var KEY='__muse_login_email';"
+    "function valid(s){"
+    "  return typeof s==='string' && s.indexOf('@')>0 && s.indexOf('.')>1"
+    "    && s.indexOf(' ')<0 && s.length<=254;}"
+    "function findInput(){"
+    "  var els=document.querySelectorAll('input[type=email],input[name*=email i],"
+    "input[autocomplete*=email i],input[placeholder*=mail i]');"
+    "  for(var i=0;i<els.length;i++){"
+    "    var t=(els[i].type||'').toLowerCase();"
+    "    if(t && t!=='email' && t!=='text' && t!=='search') continue;"
+    "    return els[i];}"
+    "  return null;}"
+    "function commit(v){"
+    "  v=(v||'').trim().toLowerCase();"
+    "  if(!valid(v)) return;"
+    "  try{sessionStorage.setItem(KEY,v);}catch(e){}}"
+    "function onSubmit(){"
+    "  var inp=findInput();"
+    "  if(inp) commit(inp.value);"
+    "  else{"
+    "    var d='';"
+    "    try{d=sessionStorage.getItem(KEY+'_draft')||'';}catch(e){}"
+    "    commit(d);}}"
+    "document.addEventListener('submit',onSubmit,true);"
+    "document.addEventListener('input',function(e){"
+    "  var inp=findInput();"
+    "  if(!inp || e.target!==inp) return;"
+    "  var v=(inp.value||'').trim().toLowerCase();"
+    "  try{"
+    "    if(valid(v)) sessionStorage.setItem(KEY+'_draft',v);"
+    "    else sessionStorage.removeItem(KEY+'_draft');"
+    "  }catch(e){}"
+    "},true);"
+    "document.addEventListener('keydown',function(e){"
+    "  if(e.key!=='Enter') return;"
+    "  var inp=findInput();"
+    "  if(!inp) return;"
+    "  var pw=inp.form ? inp.form.querySelector('input[type=password]') : null;"
+    "  if(pw && document.activeElement!==pw) commit(inp.value);"
+    "},true);"
+    "})();"
+)
 
-    muse.ai 登录后的账户身份走加密通道（Noise WS），cookie 持有者也读不出
-    账户名；唯一窗口是登录过程中用户在输入框里填的邮箱——CDP 直接可读。
-    在 cookie 轮询循环里捎带调用（2s 一次），抓不到返回空串，绝不抛异常。
-    隐私：只在本地用作 label，不进日志。
+EMAIL_READ_JS = (
+    "(function(){"
+    "var v='';"
+    "try{v=sessionStorage.getItem('__muse_login_email')||'';}catch(e){}"
+    "if(!v){"
+    "  var els=document.querySelectorAll('input[type=email],input[name*=email i],"
+    "input[autocomplete*=email i],input[placeholder*=mail i]');"
+    "  for(var i=0;i<els.length;i++){"
+    "    var t=(els[i].type||'').toLowerCase();"
+    "    if(t && t!=='email' && t!=='text' && t!=='search') continue;"
+    "    var x=(els[i].value||'').trim();"
+    "    if(x){v=x;break;}}}"
+    "return v;"
+    "})()"
+)
+
+
+def open_page_ws(port: int, timeout: float = 30.0) -> tuple[WS, str]:
+    """连接页面级 CDP target（patch33b）。
+
+    浏览器级 WebSocket 不支持 Runtime.evaluate（-32601）——页面 DOM 采集
+    必须走页面 target。返回 (page ws, targetId)；找不到 muse.ai 页面返回
+    (None, "")，调用方继续走浏览器级 cookie 轮询（页面可能还没开）。
+    """
+    deadline = time.time() + timeout
+    url = f"http://127.0.0.1:{port}/json/list"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                targets = json.load(r)
+            for t in targets:
+                if (t.get("type") == "page"
+                        and "muse.ai" in (t.get("url") or "")):
+                    return WS(t["webSocketDebuggerUrl"]), t.get("id", "")
+        except Exception:                          # noqa: BLE001
+            pass
+        time.sleep(0.5)
+    return None, ""
+
+
+def sanitize_email_candidate(v: str) -> str:
+    """邮箱候选值校验（页面钩子 JS 同规则的服务端镜像，防 JS 端漏判）。"""
+    if not isinstance(v, str):
+        return ""
+    v = v.strip().lower()
+    if ("@" not in v or v.count("@") != 1 or v.startswith("example")
+            or v.endswith("@muse.ai") or len(v) > 254):
+        return ""
+    local, _, dom = v.partition("@")
+    if "." not in dom or len(local) < 2:
+        return ""
+    return v
+
+
+def probe_login_email(ws: WS) -> str:
+    """从页面级 CDP 读登录邮箱（patch33b）。
+
+    只接受页面 target 的 WS（browser-level 不支持 Runtime.evaluate，会
+    抛错返回空串，绝不崩主轮询）。读 sessionStorage 定稿值，兜底登录
+    输入框现值。隐私：只在本地用作 label，不进日志。
     """
     try:
-        res = ws.call("Runtime.evaluate", {"expression": (
-            "(function(){"
-            "var els = document.querySelectorAll('input[type=email], input[name*=email i],"
-            " input[autocomplete*=email i], input[placeholder*=mail i]');"
-            "for (var i = 0; i < els.length; i++) {"
-            "  var v = (els[i].value || '').trim();"
-            "  if (v && v.indexOf('@') > 0 && v.indexOf('.') > 1 && v.indexOf(' ') < 0) return v;"
-            "}"
-            "return '';"
-            "})()"),
-            "returnByValue": True}, timeout=5)
-        v = res.get("result", {}).get("value")
-        if not isinstance(v, str):
-            return ""
-        # 基本形态校验：xx@yy.zz；再挡掉 muse 页面上可能出现的示例文案
-        if "@" not in v or v.startswith("example") or v.endswith("muse.ai"):
-            return ""
-        return v.strip().lower()
+        res = ws.call("Runtime.evaluate",
+                      {"expression": EMAIL_READ_JS, "returnByValue": True},
+                      timeout=5)
+        return sanitize_email_candidate(res.get("value") if isinstance(res, dict) else res)
     except Exception:                              # noqa: BLE001
         return ""
 
@@ -500,6 +591,22 @@ def main() -> int:
             say("  （日常 Chrome 在跑时，新窗口会被它接管，调试端口起不来。）")
             return 4
         ws = WS(ws_url)
+        # patch33b：连接 muse.ai 页面 target 装邮箱采集钩子。页面刚启动可能
+        # 还没出现在 /json/list，等 10s 内出现即可；连不上不影响 cookie 主链路
+        # （自动命名降级为占位名，登录本身照常）。
+        page_ws = None
+        try:
+            page_ws, _tid = open_page_ws(args.port, 10)
+            if page_ws is not None:
+                page_ws.call("Runtime.evaluate",
+                             {"expression": EMAIL_HOOK_JS, "returnByValue": True},
+                             timeout=5)
+        except Exception as exc:                    # noqa: BLE001
+            say(f"  （提示：登录邮箱自动命名钩子未装上：{type(exc).__name__}，"
+                f"不影响导入，仅影响自动命名）")
+            if page_ws is not None:
+                page_ws.close()
+                page_ws = None
 
         say()
         if first_time:
@@ -526,14 +633,11 @@ def main() -> int:
                 continue
 
             have = [n for n in ESSENTIAL if n in got]
-            if auto_label and not got_email:
-                # patch33：cookie 轮询捎带抓登录邮箱（每轮一次，抓到即停）
-                got_email = probe_login_email(ws)
-                if got_email:
-                    cand = email_to_label(got_email)
-                    if cand:
-                        args.label = cand
-                        say(f"  ✓ 从登录输入框识别到账户邮箱，自动命名：{cand}")
+            if auto_label and not got_email and page_ws is not None:
+                # patch33b：cookie 轮询捎带读钩子定稿值（每轮读，提交前草稿
+                # 会变，登录确认前的最新定稿才是可信命名——但轮询端只在登录
+                # 成功后用它命名，见下方 probe_status==200 分支）。
+                got_email = probe_login_email(page_ws)
             if len(have) == len(ESSENTIAL):
                 # patch26：cookie 在手 + 服务端确认登录态才动手。旧的失效
                 # cookie 挂在 profile 里时单看「有 hatch_sess」会误判完成。
@@ -544,6 +648,14 @@ def main() -> int:
                     last_probe = now
                     probe_status = session_status(got)
                 if probe_status == 200:
+                    # patch33b：命名只在**登录确认后**落定——用此时读到的
+                    # 钩子定稿值（提交定稿/输入草稿均为最新），登录前的中间
+                    # 轮询值不再冻结 label。用户显式传了 --label 不覆盖。
+                    if auto_label and got_email:
+                        cand = email_to_label(got_email)
+                        if cand:
+                            args.label = cand
+                            say(f"  ✓ 从登录输入框识别到账户邮箱，自动命名：{cand}")
                     break
                 if now - last_note > 10:
                     last_note = now
@@ -587,10 +699,10 @@ def main() -> int:
         except RuntimeError as exc:
             say(f"✗ {exc}")
             say()
-            say("  cookie 已经抓到了，但上传失败。你可以手动复制下面这行，")
-            say("  粘贴到管理页面的「导入账号」输入框：")
-            say()
-            say("  " + "; ".join(f"{k}={v['value']}" for k, v in got.items()))
+            say("  cookie 已经抓到了，但上传失败。为避免凭据外泄，这里")
+            say("  不再回显 cookie 值。请直接重跑本脚本重试（会话仍在")
+            say("  profile 里，几秒即可完成）；或回管理页重新生成一次性")
+            say("  令牌后再跑。多次失败时用 --keep-open 保住窗口排查网络。")
             return 6
 
         say()
@@ -611,6 +723,8 @@ def main() -> int:
     finally:
         if ws:
             ws.close()
+        if page_ws is not None:
+            page_ws.close()
         if not args.keep_open:
             try:
                 proc.terminate()

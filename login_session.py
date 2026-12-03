@@ -89,6 +89,18 @@ class RemoteLoginSession:
         self.page = CDP(ws_url, timeout=120)
         self.page.send("Page.enable")
         self.page.send("Runtime.enable")
+        # patch33b：登录邮箱采集钩子——在**当前文档**立即装一次，并挂
+        # addScriptToEvaluateOnNewDocument 让后续每次导航（magic link 跳转等）
+        # 自动重装。钩子只在提交/输入时把最新合法邮箱写进 sessionStorage
+        # （同一 tab 跨导航存活），轮询端读它，页面跳走后仍能取回。
+        try:
+            self.page.send("Page.addScriptToEvaluateOnNewDocument",
+                           {"source": self._EMAIL_HOOK_JS})
+            self.page.send("Runtime.evaluate",
+                           {"expression": self._EMAIL_HOOK_JS, "returnByValue": True},
+                           timeout=5)
+        except Exception:                              # noqa: BLE001
+            pass                                       # 采集失败不影响登录主链路
         self.page.send("Page.startScreencast", {
             "format": "jpeg", "quality": SCREEN_JPEG_QUALITY,
             "maxWidth": SCREEN_MAX_WIDTH, "everyNthFrame": 1,
@@ -187,37 +199,98 @@ class RemoteLoginSession:
             self.error = f"输入转发失败：{type(exc).__name__}"
 
     # ------------------------------------------------------------ 登录检测
-    _EMAIL_JS = (
+    # patch33b：登录页邮箱采集钩子（页面内自跑，不受轮询时序影响）。
+    # ① 找登录邮箱输入框（type=email / name / autocomplete / placeholder 启发式）；
+    # ② input 时记草稿（同一文档内的最新输入，用户改错可自我纠正）；
+    # ③ 表单 submit 或密码框回车时把草稿「定稿」进 sessionStorage（跨导航存活）；
+    # ④ 轮询端 _grab_login_email 读定稿值（找不到登录表单=已登录跳转走，读
+    #    sessionStorage 仍有效）。只认 xx@yy.zz 形态，绝不碰聊天正文/其它输入。
+    _EMAIL_HOOK_JS = (
         "(function(){"
-        "var els = document.querySelectorAll('input[type=email], input[name*=email i],"
-        " input[autocomplete*=email i], input[placeholder*=mail i]');"
-        "for (var i = 0; i < els.length; i++) {"
-        "  var v = (els[i].value || '').trim();"
-        "  if (v && v.indexOf('@') > 0 && v.indexOf('.') > 1 && v.indexOf(' ') < 0) return v;"
-        "}"
-        "return '';"
-        "})()"
+        "if (window.__museEmailHook) return; window.__museEmailHook=1;"
+        "var KEY='__muse_login_email';"
+        "function valid(s){"
+        "  return typeof s==='string' && s.indexOf('@')>0 && s.indexOf('.')>1"
+        "    && s.indexOf(' ')<0 && s.length<=254;}"
+        "function findInput(){"
+        "  var els=document.querySelectorAll('input[type=email],input[name*=email i],"
+        "input[autocomplete*=email i],input[placeholder*=mail i]');"
+        "  for(var i=0;i<els.length;i++){"
+        "    var t=(els[i].type||'').toLowerCase();"
+        "    if(t && t!=='email' && t!=='text' && t!=='search') continue;"
+        "    return els[i];}"
+        "  return null;}"
+        "function commit(v){"
+        "  v=(v||'').trim().toLowerCase();"
+        "  if(!valid(v)) return;"
+        "  try{sessionStorage.setItem(KEY,v);}catch(e){}}"
+        "function onSubmit(){"
+        "  var inp=findInput();"
+        "  if(inp) commit(inp.value);"
+        "  else{"
+        "    var d='';"
+        "    try{d=sessionStorage.getItem(KEY+'_draft')||'';}catch(e){}"
+        "    commit(d);}}"
+        "document.addEventListener('submit',onSubmit,true);"
+        "document.addEventListener('input',function(e){"
+        "  var inp=findInput();"
+        "  if(!inp || e.target!==inp) return;"
+        "  var v=(inp.value||'').trim().toLowerCase();"
+        "  try{"
+        "    if(valid(v)) sessionStorage.setItem(KEY+'_draft',v);"
+        "    else sessionStorage.removeItem(KEY+'_draft');"
+        "  }catch(e){}"
+        "},true);"
+        "document.addEventListener('keydown',function(e){"
+        "  if(e.key!=='Enter') return;"
+        "  var inp=findInput();"
+        "  if(!inp) return;"
+        "  var pw=inp.form ? inp.form.querySelector('input[type=password]') : null;"
+        "  if(pw && document.activeElement!==pw) commit(inp.value);"
+        "},true);"
+        "})();"
     )
 
     def _grab_login_email(self) -> str:
-        """patch33：登录页输入框抓邮箱（见 tools/get_muse_cookie.py 同款）。
+        """patch33b：读页面钩子定稿的登录邮箱（见 _EMAIL_HOOK_JS）。
 
-        muse.ai 登录后身份走加密 Noise WS，已登录态读不出账户名；唯一窗口
-        是登录中用户填的邮箱。必须在**登录成功前**抓（登录后页面跳转聊天
-        界面输入框消失）。抓不到返回空串；隐私：只作 label 用，不进日志。
+        优先 sessionStorage 定稿值（表单提交/回车时写入，跨导航存活）；
+        兜底取当前登录输入框现值（覆盖直接跳转、钩子未及装上的场景）。
+        登录成功后页面跳走输入框消失，sessionStorage 值仍在。抓不到返回
+        空串；隐私：只作 label 用，不进日志。
         """
         if not self.page:
             return ""
+        read_js = (
+            "(function(){"
+            "var v='';"
+            "try{v=sessionStorage.getItem('__muse_login_email')||'';}catch(e){}"
+            "if(!v){"
+            "  var els=document.querySelectorAll('input[type=email],input[name*=email i],"
+            "input[autocomplete*=email i],input[placeholder*=mail i]');"
+            "  for(var i=0;i<els.length;i++){"
+            "    var t=(els[i].type||'').toLowerCase();"
+            "    if(t && t!=='email' && t!=='text' && t!=='search') continue;"
+            "    var x=(els[i].value||'').trim();"
+            "    if(x){v=x;break;}}}"
+            "return v;"
+            "})()"
+        )
         try:
             res = self.page.send("Runtime.evaluate",
-                                 {"expression": self._EMAIL_JS,
-                                  "returnByValue": True}, timeout=5)
+                                 {"expression": read_js, "returnByValue": True},
+                                 timeout=5)
             v = ((res.get("result") or {}).get("result") or {}).get("value")
             if not isinstance(v, str):
                 return ""
-            if "@" not in v or v.startswith("example") or v.endswith("muse.ai"):
+            v = v.strip().lower()
+            if ("@" not in v or v.count("@") != 1 or v.startswith("example")
+                    or v.endswith("@muse.ai") or len(v) > 254):
                 return ""
-            return v.strip().lower()
+            local, _, _dom = v.partition("@")
+            if "." not in _dom or len(local) < 2:
+                return ""
+            return v
         except Exception:                          # noqa: BLE001
             return ""
 
@@ -244,10 +317,10 @@ class RemoteLoginSession:
         if now - self._last_probe < PROBE_INTERVAL:
             return self.logged_in
         self._last_probe = now
-        # patch33：登录中（含跳转前的最后一轮）捎带抓登录邮箱——登录成功后
-        # 页面跳走输入框就没了。抓到即不再重复抓。
-        if not self.login_email:
-            self.login_email = self._grab_login_email()
+        # patch33b：登录全程每轮都读钩子定稿值（提交时才定稿，改错自动纠正；
+        # 不冻结首值——读到新值覆盖，本轮读失败保留旧值）。登录成功跳走后
+        # sessionStorage 值仍可读回。
+        self.login_email = self._grab_login_email() or self.login_email
         probe = self.on_login_probe or self._probe_logged_in
         try:
             self.logged_in = bool(probe(engine))
