@@ -214,6 +214,10 @@ class Config:
         default_factory=lambda: _env("MUSE2API_CREDENTIAL_KEY", ""))
     onemail_base_url: str = field(
         default_factory=lambda: _env("MUSE2API_ONEMAIL_BASE", "https://mail-api.mangoqwq.com"))
+    # One-Mail 统一收件箱只读 API Key（推荐：role=readonly, allowed_sources=["cf_routing"]）。
+    # 配置后，catch-all 域名下的邮箱 OTP 账号无需每号单独保存 onemail_jwt。
+    onemail_api_key: str = field(
+        default_factory=lambda: _env("MUSE2API_ONEMAIL_API_KEY", ""))
 
     @property
     def data_dir(self) -> str:

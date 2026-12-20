@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from cdp import CDP
-from credentials import fetch_onemail_otp, generate_totp, unseal_secret
+from credentials import fetch_code_api_otp, fetch_onemail_otp, generate_totp, unseal_secret
 from proxy import HTTPProxyRelay
 
 SITE = "https://muse.ai/"
@@ -52,7 +52,11 @@ def _allowed_muse_url(url: str) -> bool:
     except ValueError:
         return False
     host = (parts.hostname or "").lower()
-    return parts.scheme in ("http", "https") and (host == "muse.ai" or host.endswith(".muse.ai"))
+    return parts.scheme in ("http", "https") and (
+        host == "muse.ai"
+        or host.endswith(".muse.ai")
+        or host in ("account.meta.com", "auth.meta.com")
+    )
 
 
 def _click_point(page: CDP, x: float, y: float) -> None:
@@ -97,71 +101,134 @@ def _click_button_matching(page: CDP, patterns: list[str]) -> str | None:
     return info.get("text") or ""
 
 
-def _fill_visible_input(page: CDP, selectors: list[str], value: str) -> bool:
+def _fill_visible_input(page: CDP, selectors: list[str], value: str,
+                        fallback_types: tuple[str, ...] = (),
+                        allow_unmount: bool = False) -> bool:
     js = f"""(() => {{
         const sels = {json.dumps(selectors)};
+        const fbTypes = {json.dumps(list(fallback_types))};
         const vis = e => e.getClientRects().length > 0
             && getComputedStyle(e).visibility !== 'hidden'
             && !e.disabled && !e.readOnly;
-        for (const s of sels) {{
-            const el = [...document.querySelectorAll(s)].find(vis);
-            if (el) {{
-                el.scrollIntoView({{block: 'center'}});
-                el.focus();
-                if (el.value) el.select && el.select();
-                const r = el.getBoundingClientRect();
-                return JSON.stringify({{x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2)}});
+        const pick = () => {{
+            for (const s of sels) {{
+                const el = [...document.querySelectorAll(s)].find(vis);
+                if (el) return el;
             }}
-        }}
-        return null;
+            if (fbTypes.length) {{
+                // HTML omits type="text" on some inputs (e.g. muse.ai login box);
+                // CSS input[type="text"] misses those, so fall back to DOM property e.type.
+                const el = [...document.querySelectorAll('input')].find(
+                    e => vis(e) && fbTypes.includes((e.type || 'text').toLowerCase())
+                );
+                if (el) return el;
+            }}
+            return null;
+        }};
+        const el = pick();
+        if (!el) return null;
+        el.scrollIntoView({{block: 'center', behavior: 'instant'}});
+        el.focus();
+        if (el.value) el.select && el.select();
+        const r = el.getBoundingClientRect();
+        return JSON.stringify({{x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2)}});
     }})()"""
     raw = page.js(js)
     if not raw:
         return False
     pt = json.loads(raw)
     _click_point(page, pt["x"], pt["y"])
+    time.sleep(0.15)
     # Select all & clear existing value before inserting text
     page.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "code": "KeyA", "modifiers": 2})
     page.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a", "code": "KeyA", "modifiers": 2})
     page.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace"})
     page.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace"})
     page.send("Input.insertText", {"text": value})
-    # Verify input received value (fallback to React nativeInputValueSetter if needed)
+    time.sleep(0.25)
+    # Verify input received value (fallback to React nativeInputValueSetter if needed).
+    # For OTP boxes that auto-submit & unmount immediately after insertText, treat
+    # element disappearance as success when allow_unmount=True.
     filled_ok = page.js(f"""(() => {{
         const sels = {json.dumps(selectors)};
+        const fbTypes = {json.dumps(list(fallback_types))};
+        const allowUnmount = {json.dumps(allow_unmount)};
         const vis = e => e.getClientRects().length > 0
             && getComputedStyle(e).visibility !== 'hidden'
             && !e.disabled && !e.readOnly;
+        let el = null;
         for (const s of sels) {{
-            const el = [...document.querySelectorAll(s)].find(vis);
-            if (el) {{
-                if ((el.value || '').length > 0) return true;
-                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                if (setter) {{
-                    setter.call(el, {json.dumps(value)});
-                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
-                    return (el.value || '').length > 0;
-                }}
-            }}
+            el = [...document.querySelectorAll(s)].find(vis);
+            if (el) break;
         }}
-        return false;
+        if (!el && fbTypes.length) {{
+            el = [...document.querySelectorAll('input')].find(
+                e => vis(e) && fbTypes.includes((e.type || 'text').toLowerCase())
+            );
+        }}
+        if (el) {{
+            if ((el.value || '').length > 0) return 'filled';
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            if (setter) {{
+                setter.call(el, {json.dumps(value)});
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                if ((el.value || '').length > 0) return 'filled';
+            }}
+            return allowUnmount ? 'cleared_after_insert' : 'empty';
+        }}
+        return allowUnmount ? 'unmounted' : 'missing';
     }})()""")
-    return bool(filled_ok)
+    return filled_ok in ("filled", "unmounted", "cleared_after_insert")
 
 
-def _submit_form(page: CDP) -> None:
+def _has_visible_login_input(page: CDP) -> bool:
+    return bool(page.js(
+        "!![...document.querySelectorAll('input')].find("
+        "e => e.getClientRects().length > 0 && !e.disabled && !e.readOnly "
+        "&& ['text','email','password','tel','number'].includes((e.type || 'text').toLowerCase()))"
+    ))
+
+
+def _continue_button_state(page: CDP) -> str:
+    """Return 'enabled' | 'disabled' | 'absent' for a visible primary Continue button."""
+    val = page.js("""(() => {
+        const btns = [...document.querySelectorAll('button,[role=button]')].filter(
+            e => e.getClientRects().length > 0
+                && getComputedStyle(e).visibility !== 'hidden'
+                && /^continue$/i.test((e.innerText || e.getAttribute('aria-label') || '').trim())
+        );
+        if (!btns.length) return 'absent';
+        return btns.some(b => !b.disabled && b.getAttribute('aria-disabled') !== 'true')
+            ? 'enabled' : 'disabled';
+    })()""")
+    return val if val in ("enabled", "disabled") else "absent"
+
+
+def _submit_form(page: CDP, prefer_continue_only: bool = False) -> None:
+    if prefer_continue_only:
+        clicked = _click_button_matching(page, [r"^continue$"])
+        if clicked:
+            return
+        page.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter"})
+        page.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter"})
+        return
     clicked = _click_button_matching(page, [
-        r"^(continue|next|log\s*in|sign\s*in|verify|submit|confirm)$",
-        r"continue|log\s*in|sign\s*in|verify|submit",
+        r"^(continue|next|verify|submit|confirm)$",
+        r"^(log\s*in|sign\s*in)$",
+        r"continue|verify|submit",
     ])
     if not clicked:
         page.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter"})
         page.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter"})
 
 
-def _harvest_cookies(page: CDP, context_id: str) -> tuple[dict[str, str], dict[str, int]]:
-    res = page.send("Storage.getCookies", {"browserContextId": context_id})
+def _harvest_cookies(page: CDP, context_id: str | None = None,
+                     browser: CDP | None = None) -> tuple[dict[str, str], dict[str, int]]:
+    if browser is not None and context_id:
+        res = browser.send("Storage.getCookies", {"browserContextId": context_id})
+    else:
+        res = page.send("Storage.getCookies")
     cookies: dict[str, str] = {}
     cookies_exp: dict[str, int] = {}
     for c in (res.get("result") or {}).get("cookies", []):
@@ -228,7 +295,8 @@ def _detect_risk_gate(url: str, body_text: str, page: CDP) -> str | None:
 
 
 def run_auto_login(engine, acc: dict, auth_profile: dict, cred_key: str,
-                   timeout: int = 120, onemail_default_base: str = "https://mail-api.mangoqwq.com") -> AutoLoginResult:
+                   timeout: int = 120, onemail_default_base: str = "https://mail-api.mangoqwq.com",
+                   onemail_api_key: str = "", require_proxy: bool = False) -> AutoLoginResult:
     """在隔离 BrowserContext 中自动登录 muse.ai 并返回有效 Cookie。"""
     if not auth_profile:
         return AutoLoginResult(ok=False, error="账号未配置自动登录凭据", stage="init")
@@ -241,20 +309,27 @@ def run_auto_login(engine, acc: dict, auth_profile: dict, cred_key: str,
         password = unseal_secret(auth_profile.get("password_enc") or "", cred_key)
         totp_secret = unseal_secret(auth_profile.get("totp_secret_enc") or "", cred_key)
         onemail_jwt = unseal_secret(auth_profile.get("onemail_jwt_enc") or "", cred_key)
+        code_api_token = unseal_secret(auth_profile.get("code_api_token_enc") or "", cred_key)
     except ValueError as exc:
         return AutoLoginResult(ok=False, error=f"凭据解密失败: {exc}", stage="decrypt")
 
     onemail_base = (auth_profile.get("onemail_base") or onemail_default_base).strip()
+    code_api_url = (auth_profile.get("code_api_url") or "").strip()
+    has_code_api = bool(code_api_url and code_api_token)
+    unified_key = (onemail_api_key or "").strip()
     if auth_type == "password" and not password:
         return AutoLoginResult(ok=False, error="密码登录模式缺少密码", stage="init")
-    if auth_type == "email_otp" and not onemail_jwt:
-        return AutoLoginResult(ok=False, error="邮箱 OTP 模式缺少 One-Mail JWT", stage="init")
+    if auth_type == "email_otp" and not has_code_api and not onemail_jwt and not unified_key:
+        return AutoLoginResult(ok=False, error="邮箱 OTP 模式缺少取码链接、One-Mail JWT 或全局 API Key", stage="init")
+
+    proxy = acc.get("proxy") or None
+    if require_proxy and not proxy:
+        return AutoLoginResult(ok=False, error="缺少账号出口代理，已拒绝无代理直连登录", stage="proxy_required")
 
     engine.start()
     if not getattr(engine, "browser", None):
         return AutoLoginResult(ok=False, error="浏览器未就绪，无法执行自动登录", stage="browser")
 
-    proxy = acc.get("proxy") or None
     relay: HTTPProxyRelay | None = None
     ctx_id: str | None = None
     page: CDP | None = None
@@ -301,7 +376,7 @@ def run_auto_login(engine, acc: dict, auth_profile: dict, cred_key: str,
 
         while time.monotonic() < deadline:
             time.sleep(1.5)
-            cookies, cookies_exp = _harvest_cookies(page, ctx_id)
+            cookies, cookies_exp = _harvest_cookies(page, ctx_id, browser=engine.browser)
             if "hatch_sess" in cookies and _verify_session_http(cookies, relay):
                 return AutoLoginResult(
                     ok=True, cookies=cookies, cookies_exp=cookies_exp, stage="verified"
@@ -328,8 +403,10 @@ def run_auto_login(engine, acc: dict, auth_profile: dict, cred_key: str,
 
             low_txt = body_text.lower()
 
-            # 1. 首页入口：点击 Sign in / Log in / Use another account
-            if not sign_in_clicked:
+            # 1. 首页入口：仅在当前屏幕尚无可见登录输入框时点击 Sign in / Log in，
+            # 避免 muse.ai 首页已内置邮箱框时误点底部 Log in 按钮把页面滚走。
+            has_vis_input = _has_visible_login_input(page)
+            if not sign_in_clicked and not has_vis_input:
                 hit = _click_button_matching(page, [
                     r"^(sign\s*in|log\s*in)$",
                     r"use another account|continue with email|sign\s*in|log\s*in",
@@ -359,43 +436,75 @@ def run_auto_login(engine, acc: dict, auth_profile: dict, cred_key: str,
 
             # 3. 邮箱 OTP / Magic Link 页面检测
             is_otp_screen = any(k in low_txt for k in (
-                "enter the code", "verification code", "check your email",
-                "we sent a code", "sent a login link", "one-time code", "6-digit",
+                "enter the code", "enter code", "verification code", "confirmation code",
+                "check your email", "verify your email", "we sent a code", "sent you a code",
+                "sent a login link", "one-time code", "6-digit", "enter the 6-digit",
             ))
             if is_otp_screen and not otp_submitted:
-                if not onemail_jwt:
+                if not has_code_api and not onemail_jwt and not unified_key:
                     return AutoLoginResult(
                         ok=False,
-                        error="Muse 要求邮箱验证码/确认，但未配置 One-Mail JWT",
+                        error="Muse 要求邮箱验证码/确认，但未配置取码链接、One-Mail JWT 或全局 API Key",
                         needs_manual=True,
                         stage="otp_required",
                     )
                 try:
-                    code, magic_link = fetch_onemail_otp(
-                        onemail_base, onemail_jwt, since_ts=login_started_at,
-                        timeout=min(45.0, max(8.0, deadline - time.monotonic())),
-                    )
+                    if has_code_api:
+                        code, magic_link = fetch_code_api_otp(
+                            code_api_url,
+                            code_api_token,
+                            since_ts=login_started_at,
+                            timeout=min(60.0, max(10.0, deadline - time.monotonic())),
+                            email_addr=identifier,
+                        )
+                    else:
+                        code, magic_link = fetch_onemail_otp(
+                            onemail_base,
+                            onemail_jwt,
+                            since_ts=login_started_at,
+                            timeout=min(45.0, max(8.0, deadline - time.monotonic())),
+                            api_key=unified_key,
+                            email_addr=identifier,
+                        )
                 except ValueError as exc:
                     return AutoLoginResult(
-                        ok=False, error=str(exc), needs_manual=True, stage="onemail_auth"
+                        ok=False, error=str(exc), needs_manual=True, stage="otp_source_auth"
                     )
                 if magic_link and _allowed_muse_url(magic_link):
                     page.send("Page.navigate", {"url": magic_link})
                     otp_submitted = True
                     continue
                 if code:
-                    if _fill_visible_input(page, [
+                    otp_sels = [
                         'input[autocomplete="one-time-code"]',
                         'input[inputmode="numeric"]',
                         'input[name*="code"]',
                         'input[name*="otp"]',
                         'input[type="text"]',
-                    ], code):
-                        _submit_form(page)
+                        'input[type="tel"]',
+                        'input[type="number"]',
+                    ]
+                    if _fill_visible_input(page, otp_sels, code,
+                                           fallback_types=("text", "tel", "number"),
+                                           allow_unmount=True):
+                        c_state = _continue_button_state(page)
+                        if c_state == "enabled":
+                            _submit_form(page, prefer_continue_only=True)
+                        elif c_state == "absent" and _has_visible_login_input(page):
+                            _submit_form(page)
                         otp_submitted = True
                         continue
+                    return AutoLoginResult(
+                        ok=False,
+                        error="已获取邮箱验证码，但未能找到或填入 OTP 输入框",
+                        stage="otp_fill_failed",
+                    )
+                src_name = "外部取码链接" if has_code_api else "One-Mail"
                 return AutoLoginResult(
-                    ok=False, error="等待 One-Mail 邮箱验证码超时", stage="otp_timeout"
+                    ok=False,
+                    error=f"等待 {src_name} 邮箱验证码超时",
+                    needs_manual=(auth_type == "password" and not onemail_jwt and not has_code_api),
+                    stage="otp_timeout",
                 )
 
             # 4. 邮箱 + 密码（兼容同屏单步表单与两步表单）
@@ -408,20 +517,26 @@ def run_auto_login(engine, acc: dict, auth_profile: dict, cred_key: str,
                     clicked_email_btn = _click_button_matching(page, [r"continue with email|email me a code"])
                     if clicked_email_btn:
                         continue
+                # 等待 SSR → React hydration 完成：muse.ai 初始 HTML 的 Continue 按钮
+                # 为 disabled，hydration 完成变 enabled 时会重置输入框，必须等它可用后再填。
+                if _continue_button_state(page) == "disabled":
+                    continue
                 email_sels = [
                     'input[type="email"]',
                     'input[autocomplete="email"]',
-                    'input[autocomplete="username"]',
+                    'input[autocomplete*="username"]',
                     'input[name*="email"]',
                     'input[name*="identifier"]',
                     'input[name*="user"]',
                     'input[type="text"]',
                 ]
-                if _fill_visible_input(page, email_sels, identifier):
+                if _fill_visible_input(page, email_sels, identifier, fallback_types=("text", "email")):
                     email_submitted = True
+                    # 紧贴提交邮箱动作记录时间戳，避免页面加载前几秒到达的旧码混入 cutoff 窗口
+                    login_started_at = time.time()
                     # 若同屏已有密码框，先填密码再统一提交；否则先提交邮箱进入下一步
                     if not has_pw:
-                        _submit_form(page)
+                        _submit_form(page, prefer_continue_only=(_continue_button_state(page) != "absent"))
                         continue
 
             if has_pw:

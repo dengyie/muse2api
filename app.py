@@ -52,7 +52,7 @@ from pydantic import model_validator, BaseModel, Field, SecretStr, field_validat
 
 from config import CFG
 from auto_login import run_auto_login
-from credentials import seal_secret
+from credentials import seal_secret, validate_code_api_url
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
@@ -881,6 +881,8 @@ class AuthProfileRequest(BaseModel):
     totp_secret: str | None = None
     onemail_base: str | None = None
     onemail_jwt: str | None = None
+    code_api_url: str | None = None
+    code_api_token: str | None = None
     auto_relogin: bool = True
 
 
@@ -3178,8 +3180,19 @@ async def remote_login_ws(ws: WebSocket, token: str = ""):
             proxy_out = {k: v for k, v in (sess.proxy or {}).items()
                          if not k.startswith("_")}
             binding = (sess.proxy or {}).get("_binding")
+            # patch33：自动命名——label 无显式指定（落 ID/时间戳占位态）时，
+            # 用登录页输入框抓到的真实邮箱 @ 前缀作 label。用户在管理页
+            # 显式填了 label_hint 则尊重不覆盖。
+            final_label = sess.label
+            if sess.login_email:
+                cand = RemoteLoginSession.email_to_label(sess.login_email)
+                if cand and (not final_label or final_label == sess.aid):
+                    final_label = cand
+            if final_label != sess.label:
+                log.info("【远程登录】账号自动命名：%s → %s（来源：登录页输入框）",
+                         sess.aid, final_label)
             acc = store.add_account({k: v["value"] for k, v in cookies.items()},
-                                    sess.label, cookies_exp=exp or None, aid=sess.aid)
+                                    final_label, cookies_exp=exp or None, aid=sess.aid)
             if proxy_out:
                 store.update_account(acc["id"], proxy=proxy_out, binding=binding)
             outcome = {"t": "done", "id": acc["id"], "label": acc["label"],
@@ -3596,6 +3609,8 @@ def _build_auth_profile(req: AuthProfileRequest, existing: dict | None = None) -
         "onemail_base": (req.onemail_base if req.onemail_base is not None
                          else (existing or {}).get("onemail_base") or CFG.onemail_base_url).strip(),
         "onemail_jwt_enc": (existing or {}).get("onemail_jwt_enc", ""),
+        "code_api_url": (existing or {}).get("code_api_url", ""),
+        "code_api_token_enc": (existing or {}).get("code_api_token_enc", ""),
         "auto_relogin": bool(req.auto_relogin),
         "last_relogin_at": (existing or {}).get("last_relogin_at"),
         "last_relogin_ok": (existing or {}).get("last_relogin_ok"),
@@ -3608,11 +3623,23 @@ def _build_auth_profile(req: AuthProfileRequest, existing: dict | None = None) -
         prof["totp_secret_enc"] = seal_secret(req.totp_secret, key) if req.totp_secret else ""
     if req.onemail_jwt is not None:
         prof["onemail_jwt_enc"] = seal_secret(req.onemail_jwt, key) if req.onemail_jwt else ""
+    if req.code_api_url is not None:
+        try:
+            prof["code_api_url"] = validate_code_api_url(req.code_api_url) if req.code_api_url.strip() else ""
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    if req.code_api_token is not None:
+        prof["code_api_token_enc"] = seal_secret(req.code_api_token, key) if req.code_api_token else ""
+    if bool(prof["code_api_url"]) != bool(prof["code_api_token_enc"]):
+        raise HTTPException(400, "外部取码链接需要同时提供 code_api_url 与 code_api_token")
 
+    has_code_api = bool(prof["code_api_url"] and prof["code_api_token_enc"])
     if auth_type == "password" and not prof["password_enc"]:
         raise HTTPException(400, "密码登录模式必须提供 password")
-    if auth_type == "email_otp" and not prof["onemail_jwt_enc"]:
-        raise HTTPException(400, "邮箱 OTP 模式必须提供 One-Mail JWT (onemail_jwt)")
+    if (auth_type == "email_otp" and not has_code_api
+            and not prof["onemail_jwt_enc"] and not (CFG.onemail_api_key or "").strip()):
+        raise HTTPException(400, "邮箱 OTP 模式必须提供取码链接 (code_api_url+code_api_token)、One-Mail JWT (onemail_jwt)，或在服务端配置 MUSE2API_ONEMAIL_API_KEY")
+    prof["use_global_onemail"] = (auth_type == "email_otp" and not has_code_api and not prof["onemail_jwt_enc"])
     return prof
 
 
@@ -3641,6 +3668,8 @@ def _auto_relogin_locked(aid: str, acc: dict, force: bool = False) -> dict:
             engine, acc, prof, cred_key,
             timeout=CFG.auto_relogin_timeout,
             onemail_default_base=CFG.onemail_base_url,
+            onemail_api_key=CFG.onemail_api_key,
+            require_proxy=tetherpool.enabled(),
         )
     finally:
         GEN_LOCK.release()
@@ -3735,8 +3764,10 @@ def create_account_with_login(req: CreateWithLoginRequest, _=Depends(auth)):
             got = TP.acquire(aid, constraints=_egress_constraints(None, req))
         except Exception:
             got = None
-        if got:
-            store.update_account(aid, proxy=got, binding=got.get("_binding"))
+        if not got:
+            store.delete_account(aid)
+            raise HTTPException(502, "TetherPool 出口获取失败，已拒绝无代理直连登录")
+        store.update_account(aid, proxy=got, binding=got.get("_binding"))
     with _account_operation(aid) as locked_acc:
         res = _auto_relogin_locked(aid, locked_acc, force=True)
     if res.get("stage") == "duplicate_session":
