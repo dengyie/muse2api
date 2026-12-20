@@ -485,6 +485,29 @@ def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | Non
     store.update_account(acc_id, cookies=merged, cookies_exp=exps)
 
 
+def _note_session_unavailable(acc_id: str, exc: Exception) -> bool:
+    """记录一次「工作区未分配」观察；持续超宽限期则降级（patch34）。
+
+    单次/短时未分配沿用上游语义：落库轮换 cookie、保留原账号状态。
+    返回 True = 本次观察触发了降级（ok 由非 False 变为 False，note 由 store 写入）。
+    """
+    was_ok = (store.get_account(acc_id) or {}).get("ok") is not False
+    try:
+        snap = store.record_session_unavailable(acc_id)
+    except Exception as e:  # noqa: BLE001 — 记录失败不干扰调用方主流程
+        log.warning("记录工作区未分配观察失败 %s: %s", acc_id, e)
+        return False
+    demoted = was_ok and bool(snap) and snap.get("ok") is False
+    if demoted:
+        log.warning("【工作区未分配】账号 %s status=unavailable 已持续 %d 分钟（%d 次观察），"
+                    "移出调度；恢复后自动回池",
+                    acc_id,
+                    ((snap.get("session_unavail_last") or 0)
+                     - (snap.get("session_unavail_since") or 0)) // 60,
+                    snap.get("session_unavail_count"))
+    return demoted
+
+
 engine.cookie_sink = _persist_session_cookies
 
 
@@ -524,6 +547,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         engine._last_http_renew[acc_id] = now
         log.warning("HTTP 预续签账号 %s 未分配工作区%s: %s", acc_id,
                     "（已保存轮换后的 cookie）" if exc.rotated else "", exc)
+        # patch34：持续未分配（账号被限制）→ 宽限期后降级，不再无限保留 ok:true。
+        _note_session_unavailable(acc_id, exc)
     except Exception as exc:
         log.warning("HTTP 预续签账号 %s 异常: %s", acc_id, exc)
     return store.get_account(acc_id)
@@ -4298,7 +4323,10 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
     except MuseSessionUnavailable as exc:
         # 上游 1.6.11：未分配工作区响应可能轮换 cookie，落库但不算成功。
         _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
-        store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
+        # patch34：单次/短时未分配保留原状态；持续超宽限期则降级 ok=False
+        # （note 由 store 写入，不再覆盖回「保留账号状态」）。
+        if not _note_session_unavailable(aid, exc):
+            store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc), "cookies_rotated": exc.rotated}
     except Exception as exc:
         store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
@@ -4322,6 +4350,16 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 label = a.get("label", aid)
                 exp_at = a.get("expires_at")
                 last_ka = a.get("last_keepalive") or 0
+                # patch34：失效账号探测退避。ok=False 的账号 last_keepalive 停在最后
+                # 一次成功，原判定 (now - last_ka) > 6h 恒真 → 每轮（15 分钟）全量
+                # 重撞（2026-12 生产实证：3 个 401 死号连撞 10 天，每轮各一次上游
+                # 请求，纯噪声且加深风控画像）。按最近一次检测时间退避：带自动重登
+                # 档案的跟随重登冷却（恢复及时性不变），无档案的纯死号 6 小时一次。
+                if a.get("ok") is False:
+                    backoff = CFG.auto_relogin_cooldown if a.get("auth_profile") else 6 * 3600
+                    if now - max(last_ka, a.get("checked_at") or 0) < backoff:
+                        skipped.append({"id": aid, "label": label, "reason": "失效账号退避中"})
+                        continue
 
                 needs_run = (
                     force
@@ -4372,6 +4410,12 @@ def _warmup_browser_sync():
         engine.start()
         engine.ensure_page(refreshed["cookies"], refreshed.get("cookies_exp"), account_id=acc["id"])
         log.info("【浏览器预热】账号 %s (%s) 热备标签页与 WebSocket 已就绪", acc.get("label"), acc["id"])
+    except MuseAuthError as exc:
+        # patch34：预热撞登录页 = 会话未被接受，标红（同锚点保活语义），下次
+        # 预热自然跳过该号。
+        if acc and acc.get("ok") is not False:
+            store.mark(acc["id"], False, f"浏览器预热判死: {str(exc)[:200]}")
+        log.warning("【浏览器预热】预热异常: %s", exc)
     except Exception as exc:  # noqa: BLE001
         log.warning("【浏览器预热】预热异常: %s", exc)
     finally:
@@ -4445,9 +4489,13 @@ def _anchor_keepalive_sync(force: bool = False) -> dict | None:
                  acc.get("label"), acc["id"],
                  {k: synced.get(k) for k in ("synced", "changed") if k in synced})
         return {"id": acc["id"], "label": acc.get("label"), "synced": synced.get("synced")}
-    except MuseAuthError:
+    except MuseAuthError as exc:
         # 续签判死：把时间戳推远避免反复撞 401（账号已 mark(False)，下轮
         # 候选过滤自然跳过，这里双保险）。
+        # patch34：MuseAuthError 也可能来自 ensure_page（页面落到登录页）——该
+        # 路径此前不标红，账号照旧 ok:true 被当健康号每轮轮询。此处统一标红。
+        if acc.get("ok") is not False:
+            store.mark(acc["id"], False, f"页面保活判死: {str(exc)[:200]}")
         ANCHOR_LAST[acc["id"]] = now
         raise
     except Exception as exc:  # noqa: BLE001

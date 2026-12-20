@@ -269,6 +269,39 @@ class MuseSessionUnavailable(MuseGenerationError):
         self.rotated = rotated
 
 
+# patch34：登出落地页判定。muse.ai 2026-12 起把未登录访客（含会话有效但未分配
+# 工作区的受限账号）落到 auth.meta.com 新落地页——“Welcome to Muse · Continue
+# with Facebook / Instagram · use mobile number or email address”。文案不含任何
+# 旧关键词（log in / sign in / create an account），旧判定整段失配 → 已登出账号
+# 被归为 page_prep_timeout「未确认会话失效」，所有浏览器路径都不再标红
+# （2026-12-20 生产实证：账号 14h 拿不到工作区仍 ok:true，巡检 P2 假阳性；
+# 上游 v1.6.17 同款判定同样失配，见其 issue #96）。
+# 判据三合一：旧文案 ∪ 新落地页文案 ∪ 停在 Meta 登录域且无输入框。
+_LOGGED_OUT_RE = re.compile(r"log in|sign in|create an account|登录|use another account")
+_AUTH_LANDING_RE = re.compile(
+    r"continue with (?:facebook|instagram|google|apple)"
+    r"|use (?:mobile number|phone number) or email")
+_AUTH_HOSTS = ("auth.meta.com", "accountscenter.meta.com")
+
+
+def logged_out_landing(url: str, body: str) -> bool:
+    """页面是否落在 muse.ai 登录落地页（未登录 / 会话未被接受）。
+
+    body 取页面可见文本（大小写不敏感）；只在页面等不到输入框时调用，
+    登录后的 composer 页不会命中（thread/new 为空线程，正文无对话内容）。
+    """
+    text = (body or "").lower()
+    if _LOGGED_OUT_RE.search(text):
+        return True
+    if _AUTH_LANDING_RE.search(text):
+        return True
+    try:
+        host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    return host in _AUTH_HOSTS
+
+
 class MuseModelRefusalError(MuseGenerationError):
     """Muse completed the turn with text instead of the requested media."""
 
@@ -1220,9 +1253,12 @@ class MuseEngine:
                 "页面网关连接超时 (Connecting...)，正在自动切换账号",
                 code="gateway_connecting_timeout", stage="page_prep", retryable=True)
         # Distinguish an expired session from a page that never became ready.
-        if re.search(r"log in|sign in|create an account|登录|use another account", body):
-            raise MuseAuthError("会话已被 muse.ai 登出（可能被其它登录挤掉或触发风控），"
-                                "请用浏览器扩展重新导入 cookie；未提交任何生成请求")
+        # patch34：判定并入 muse.ai 2026-12 新落地页（auth.meta.com）——旧关键词
+        # 对新文案整段失配，已登出/受限账号曾被归为「未确认会话失效」的通用超时。
+        if logged_out_landing(url_now, body):
+            raise MuseAuthError("会话未被 muse.ai 接受（页面已跳转到登录页；可能已被登出、"
+                                "被其它登录挤掉，或账号受限未分配工作区），请重新登录导入；"
+                                "未提交任何生成请求")
         # patch22：带证据的超时分类——不是账号失效，也不是会话失效。
         # patch22e：ready 只把「非 complete 且非 interactive」算未加载——
         # interactive+textarea+hydrated 是功能就绪页，不会走到这里。

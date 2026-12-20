@@ -118,8 +118,22 @@ ok "media 目录现存 $N_MEDIA 个文件（delete_local 模式应为 0~少量�
 
 hdr "P5 attach-probe（不发送不计费）"
 AID=$(curl -s -m 8 -H "Authorization: Bearer $KEY" "$BASE/admin/status" | python3 -c "import json,sys;d=json.load(sys.stdin);print([a['id'] for a in d['accounts'] if a.get('ok')][0])" 2>/dev/null)
-R=$(curl -s -m 90 -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/accounts/$AID/attach-probe" 2>/dev/null)
-echo "$R" | grep -q '"attach":true' && ok "附件链路可挂载" || bad "attach-probe: $(echo "$R" | head -c 200)"
+# patch34：无 ok 账号时不再对空 ID 发探针（原会打出 404 噪声掩盖真因），直接点名号池失效。
+if [ -z "$AID" ]; then
+  bad "无 ok 账号，attach-probe 无样本（号池失效，见 P2）"
+else
+  R=$(curl -s -m 90 -X POST -H "Authorization: Bearer $KEY" "$BASE/admin/accounts/$AID/attach-probe" 2>/dev/null)
+  if echo "$R" | grep -q '"attach":true'; then
+    ok "附件链路可挂载"
+  else
+    # 取 error 字段原文（前 230 字），不再截整段 JSON 把真因挤掉。
+    ERR=$(echo "$R" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+print((d.get('error') or d.get('detail') or d) if isinstance(d,dict) else d)" 2>/dev/null)
+    bad "attach-probe: ${ERR:-$(echo "$R" | head -c 200)}"
+  fi
+fi
 
 hdr "P6 chat 快验（muse-spark，计费项）"
 if [ "$NO_COST" = "1" ]; then
@@ -132,27 +146,42 @@ echo "$R" | grep -q '"choices"' && ok "chat 往返正常" || bad "chat: $(echo "
 fi
 
 hdr "P7 幂等重放 + 历史成品 content"
-# 取最近一个 completed 视频任务，验证 GET 幂等与 content 可取
+# 取最近的 completed 视频任务（最多 5 个），验证 GET 幂等与 content 可取。
+# patch34：成品按 delete_local 模式清理后，未进备份索引的历史任务 content 恒 503
+# （11-25 前的历史数据缺口，非回归）。原实现只取 1 个候选，号池没有新任务时
+# 本项永远 FAIL。多候选轮询：content 503 → 换下一个；全部 503 → WARN（无可验
+# 样本）；其余异常（非 200 / sha 不一致 / GET 不幂等）照旧 FAIL。
 R=$(curl -s -m 8 -H "Authorization: Bearer $KEY" "$BASE/admin/tasks")
-TID=$(echo "$R" | python3 -c "
+TIDS=$(echo "$R" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 ts=d.get('tasks',d) if isinstance(d,dict) else d
 done=[t for t in ts if t.get('kind')=='video' and t.get('status') in ('completed','succeeded','success','done')]
-print(done[0]['id'] if done else '')" 2>/dev/null)
-if [ -n "$TID" ]; then
-  S1=$(curl -s -m 8 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$TID" | sha256sum | cut -d' ' -f1)
-  S2=$(curl -s -m 8 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$TID" | sha256sum | cut -d' ' -f1)
-  [ "$S1" = "$S2" ] && ok "GET /v1/videos/$TID 幂等" || bad "GET 不幂等"
-  C1=$(curl -s -m 60 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$TID/content" -o /tmp/patrol_c1 -w '%{http_code}')
-  C2=$(curl -s -m 60 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$TID/content" -o /tmp/patrol_c2 -w '%{http_code}')
-  H1=$(sha256sum /tmp/patrol_c1 2>/dev/null | cut -d' ' -f1)
-  H2=$(sha256sum /tmp/patrol_c2 2>/dev/null | cut -d' ' -f1)
-  [ "$C1" = "200" ] && [ "$H1" = "$H2" ] && ok "content 双下载 200 + sha 一致 ($H1)" \
-    || bad "content: http=$C1/$C2 sha match=$([ "$H1" = "$H2" ] && echo yes || echo NO)"
+print(' '.join(t['id'] for t in done[:5]))" 2>/dev/null)
+if [ -n "$TIDS" ]; then
+  FIRST=$(echo "$TIDS" | awk '{print $1}')
+  S1=$(curl -s -m 8 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$FIRST" | sha256sum | cut -d' ' -f1)
+  S2=$(curl -s -m 8 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$FIRST" | sha256sum | cut -d' ' -f1)
+  [ "$S1" = "$S2" ] && ok "GET /v1/videos/$FIRST 幂等" || bad "GET 不幂等"
+  P7_CHECKED=0
+  for TID in $TIDS; do
+    C1=$(curl -s -m 60 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$TID/content" -o /tmp/patrol_c1 -w '%{http_code}')
+    if [ "$C1" = "503" ]; then
+      echo "  [WARN] $TID content 503（成品已按保留策略清理且未进备份索引），换下一个候选"
+      continue
+    fi
+    C2=$(curl -s -m 60 -H "Authorization: Bearer $KEY" "$BASE/v1/videos/$TID/content" -o /tmp/patrol_c2 -w '%{http_code}')
+    H1=$(sha256sum /tmp/patrol_c1 2>/dev/null | cut -d' ' -f1)
+    H2=$(sha256sum /tmp/patrol_c2 2>/dev/null | cut -d' ' -f1)
+    [ "$C1" = "200" ] && [ "$H1" = "$H2" ] && ok "content 双下载 200 + sha 一致 ($H1)" \
+      || bad "content: http=$C1/$C2 sha match=$([ "$H1" = "$H2" ] && echo yes || echo NO)"
+    P7_CHECKED=1
+    break
+  done
+  [ "$P7_CHECKED" = "0" ] && warn "近 $(echo $TIDS | wc -w) 个 completed 视频任务的成品均已清理，无可验样本（需一笔新出片后本项才恢复实质校验）"
   rm -f /tmp/patrol_c1 /tmp/patrol_c2
 else
-  echo "  [WARN] 无历史 completed 视频任务可验（首次部署或全部失败）"
+  warn "无历史 completed 视频任务可验（首次部署或全部失败）"
 fi
 
 hdr "P8 图片 E2E（计费项）"

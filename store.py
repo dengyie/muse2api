@@ -61,6 +61,14 @@ ESSENTIAL_COOKIES = ("hatch_sess",)
 VIDEO_REFUSAL_FREEZE_AT = 3
 VIDEO_FREEZE_DAYS = 7
 
+# patch34：工作区未分配（/api/session HTTP 200 但 status=unavailable）降级阈值。
+# 上游语义是「单次未分配可能是工作区轮换瞬态，不判死」；这里补「持续多久算
+# 失效」的兜底：连续观察 ≥ MIN_SEEN 次且自首次起持续 ≥ GRACE 秒 → ok=False。
+SESSION_UNAVAILABLE_GRACE = 1800
+SESSION_UNAVAILABLE_MIN_SEEN = 2
+# 两次观察间隔超过该值视为新一轮（中间没有任何探测的长期静默不计入连续性）。
+SESSION_UNAVAILABLE_GAP = 24 * 3600
+
 
 # ---------------- patch17：每账号稳定指纹档案 ----------------
 # 目的：号池规模化时，账号之间互不相同、单账号跨重启稳定（设备身份隔离）。
@@ -489,6 +497,7 @@ class Store:
                         # ponytail: 只信实际 Cookie 到期时间或原导入锚点，不凭检测成功虚推 48h。
                         a["expires_at"] = account_expiry(
                             a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
+                        self._clear_session_unavail(a)
                     if note:
                         a["note"] = note[:300]
                     a["checked_at"] = now_ts
@@ -501,7 +510,52 @@ class Store:
                     a["ok"] = ok
                     a["note"] = note[:300]
                     a["checked_at"] = int(time.time())
+                    if ok:
+                        self._clear_session_unavail(a)
             _write(self.cfg.accounts_file, self.accounts)
+
+    # ---------------- patch34：工作区未分配（status=unavailable）降级 ----------------
+    @staticmethod
+    def _clear_session_unavail(a: dict):
+        a.pop("session_unavail_since", None)
+        a.pop("session_unavail_last", None)
+        a.pop("session_unavail_count", None)
+
+    def record_session_unavailable(self, aid: str) -> dict | None:
+        """记录一次「/api/session 200 但未分配工作区」观察；持续超宽限期则降级 ok=False。
+
+        上游 1.6.11 语义：单次未分配可能是工作区轮换中的瞬态，落库轮换后的
+        cookie 但不判死。缺口：没有任何「持续多久算失效」的兜底——账号被 Meta
+        限制后（2026-12-20 实证：重登成功拿到 hatch_sess，但不再分配工作区，
+        无 hatch_vml/hatch_gw）会永远挂着 ok:true，调度与巡检都当健康号。
+        只在「连续 ≥ SESSION_UNAVAILABLE_MIN_SEEN 次且自首次起持续 ≥
+        SESSION_UNAVAILABLE_GRACE」时把 ok 置 False（enabled 开关不动，属用户
+        设置）；任一次 assigned 即清零（touch_keepalive / mark / update_account
+        的 ok=True 路径），账号恢复后自动回池。返回账号快照，不存在返回 None。
+        """
+        with _LOCK:
+            for a in self.accounts:
+                if a["id"] == aid:
+                    now_ts = int(time.time())
+                    since = a.get("session_unavail_since") or 0
+                    count = a.get("session_unavail_count") or 0
+                    if not since or now_ts - (a.get("session_unavail_last") or 0) > SESSION_UNAVAILABLE_GAP:
+                        since, count = now_ts, 0
+                    count += 1
+                    a["session_unavail_since"] = since
+                    a["session_unavail_last"] = now_ts
+                    a["session_unavail_count"] = count
+                    if (count >= SESSION_UNAVAILABLE_MIN_SEEN
+                            and now_ts - since >= SESSION_UNAVAILABLE_GRACE):
+                        a["ok"] = False
+                        a["note"] = (
+                            "工作区未分配 (status=unavailable) 已持续 %d 分钟——会话有效但 muse.ai "
+                            "未给该账号分配工作区（多为账号被限制/风控锁定），已移出调度；恢复后自动回池"
+                            % ((now_ts - since) // 60))[:300]
+                    a["checked_at"] = now_ts
+                    _write(self.cfg.accounts_file, self.accounts)
+                    return dict(a)
+            return None
 
     # ---------------- patch30：视频风控熔断（refusal×3 冻结 7 天） ----------------
     @staticmethod
@@ -594,6 +648,8 @@ class Store:
                     for k, v in kw.items():
                         if v is not None or k == "ok":
                             a[k] = v
+                    if kw.get("ok") is True:
+                        self._clear_session_unavail(a)
                     if "cookies_exp" in kw and kw["cookies_exp"] is not None:
                         ce = a["cookies_exp"]
                         if _is_pos(ce.get("hatch_vml")):
